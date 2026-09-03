@@ -273,3 +273,40 @@ One command. It pulls the repo fast-forward only, regenerates the installed
 Claude skill, and restarts the dashboard server when one runs. Refresh the
 dashboard tab afterwards. When the proxy itself runs, run `proxyctl restart`
 to load the new addon code.
+
+### Your local rules survive an update
+
+`rules/rules.json` is tracked, and `proxyctl` writes it, so an active install
+always has a dirty working tree. `proxyctl update` saves your rules, merges,
+then puts them back. It never asks you to commit or stash them.
+
+When an update also changes `rules/rules.json` upstream, your version wins and
+the new upstream version lands in `var/rules.upstream.json`. Nothing is lost.
+
+### When another file blocks the update
+
+`proxyctl update` refuses when a different tracked file holds local changes,
+and it names the file:
+
+```
+error: these tracked files hold local changes, so the update would overwrite them:
+    docs/manual.md
+  Commit them, or run `proxyctl update --stash` to set them aside and put them
+  back afterwards.
+```
+
+`--stash` sets those changes aside, updates, then puts them back. When the
+update changed the same file you edited, the pop cannot apply. Your work then
+stays in the stash and the working tree stays clean. Recover it with
+`git stash pop` and merge by hand.
+
+### Why an update failed
+
+`proxyctl status` reports the last failure:
+
+```
+note: the last `proxyctl update` failed: dirty_tree. Run `proxyctl update` to see why.
+```
+
+The class is one of `dirty_tree`, `diverged`, `no_upstream`, `no_git`,
+`network`, or `other`. It lives in `var/update_check.json`.
