@@ -46,6 +46,18 @@ It starts a throwaway HTTP server, starts the proxy, exercises every rule action
 against it, and asserts on the actual responses. Takes about 20 seconds. Run it
 before opening a PR.
 
+`test/run.sh` drives the addon and never calls `bin/proxyctl`, so it cannot see
+a CLI change. `proxyctl update` has its own suite:
+
+```bash
+./test/update.sh
+```
+
+It builds a bare repo, clones it twice, and runs the real CLI against it. It
+redirects `HOME` and `GIT_CONFIG_GLOBAL`, so a run cannot touch your installed
+skill or your git config. It needs no device and no network. Takes about 5
+seconds.
+
 If you touch device or certificate handling, that path needs a real phone and the
 script skips it. Say so in your PR, and paste the output of:
 

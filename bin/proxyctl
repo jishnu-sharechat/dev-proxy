@@ -42,8 +42,15 @@ WEBUI_DIR = ROOT / "webui"
 WEB_PID_FILE = VAR / "webui.pid"
 WEB_LOG_FILE = VAR / "webui.log"
 UPDATE_STAMP = VAR / "update_check.json"
+UPSTREAM_RULES_FILE = VAR / "rules.upstream.json"
 SKILL_SRC = ROOT / "skill" / "SKILL.md"
 SKILL_DST = Path.home() / ".claude" / "skills" / "dev-proxy" / "SKILL.md"
+
+# Every way `proxyctl update` can end. Keep this set closed and small: it is
+# the only thing about an update that ever leaves the machine.
+UPDATE_FAIL_CLASSES = (
+    "none", "dirty_tree", "diverged", "no_upstream", "no_git", "network", "other",
+)
 
 DEFAULT_BYPASS = ["localhost", "127.0.0.1", "10.0.2.2", "*.local"]
 
@@ -305,6 +312,9 @@ def cmd_status(cfg, args):
     if upd and upd.get("behind"):
         warn(f"update available: {upd['behind']} commit(s) behind origin/main. "
              "Run `proxyctl update`.")
+    if upd and upd.get("update_fail") not in (None, "none"):
+        warn(f"the last `proxyctl update` failed: {upd['update_fail']}. "
+             "Run `proxyctl update` to see why.")
 
 
 # ------------------------------------------------------------------ device
@@ -730,15 +740,20 @@ def read_rules():
         die(f"rules.json is not valid JSON: {exc}")
 
 
+def _atomic_write_text(path, text):
+    """Write a file the addon may read at any moment, without a torn read."""
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text)
+    tmp.replace(path)
+
+
 def write_rules(data):
     """Write rules.json atomically.
 
     The addon rereads this file on every request. A plain write lets a request
     read a half-written file, which silently drops every rule for that request.
     """
-    tmp = RULES_FILE.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(data, indent=2) + "\n")
-    tmp.replace(RULES_FILE)
+    _atomic_write_text(RULES_FILE, json.dumps(data, indent=2) + "\n")
 
 
 def _toggle_rule(rule_id, enabled):
@@ -1183,6 +1198,106 @@ def _git(*a, timeout=None):
                           capture_output=True, text=True, timeout=timeout)
 
 
+def _git_safe(*a, timeout=None):
+    """_git that survives a hang or a missing binary. Returns None on failure."""
+    try:
+        return _git(*a, timeout=timeout)
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+
+
+def _git_out(*a, timeout=None):
+    """Stdout of a git command, or "" when it fails. Never raises."""
+    res = _git_safe(*a, timeout=timeout)
+    return (res.stdout or "").strip() if res and res.returncode == 0 else ""
+
+
+def _dirty_tracked():
+    """Tracked files that differ from HEAD, staged or not.
+
+    Untracked files are deliberately excluded. A merge never overwrites one, so
+    an untracked file must not block an update.
+    """
+    res = _git_safe("diff", "--name-only", "-z", "HEAD")
+    if not res or res.returncode != 0:
+        return []
+    return [path for path in res.stdout.split("\0") if path]
+
+
+def _record_update_fail(cls):
+    """Remember how the last `proxyctl update` ended.
+
+    `proxyctl status` prints it. Only a value from UPDATE_FAIL_CLASSES is ever
+    stored: a raw git message carries absolute paths and remote URLs.
+    """
+    if cls not in UPDATE_FAIL_CLASSES:
+        cls = "other"
+    stamp = {}
+    if UPDATE_STAMP.exists():
+        try:
+            stamp = json.loads(UPDATE_STAMP.read_text())
+        except (json.JSONDecodeError, OSError):
+            stamp = {}
+    stamp["update_fail"] = cls
+    stamp["update_tried_at"] = time.time()
+    try:
+        VAR.mkdir(parents=True, exist_ok=True)
+        UPDATE_STAMP.write_text(json.dumps(stamp))
+    except OSError:
+        pass
+
+
+def _update_die(cls, msg):
+    """Record the failure class, then exit with the reason."""
+    _record_update_fail(cls)
+    die(msg)
+
+
+def _restore_rules(kept, before_merge):
+    """Put the user's rules.json back. Returns True if upstream changed it too.
+
+    The addon rereads rules.json on every request, so the write must be atomic.
+    """
+    if kept is None:
+        return False
+    upstream_changed = False
+    try:
+        after = RULES_FILE.read_text() if RULES_FILE.exists() else ""
+        if before_merge is not None and after != before_merge:
+            VAR.mkdir(parents=True, exist_ok=True)
+            UPSTREAM_RULES_FILE.write_text(after)
+            upstream_changed = True
+        _atomic_write_text(RULES_FILE, kept)
+    except OSError:
+        pass
+    return upstream_changed
+
+
+def _unstash(stashed):
+    """Put back what --stash set aside.
+
+    A pop conflicts when the update changed the same file. Git then leaves the
+    tree unmerged, which is a worse place to strand a user than not updating at
+    all. Undo the pop instead: git keeps the stash entry whenever a pop fails,
+    so the work is safe, and the tree goes back to the clean merged state.
+    """
+    if not stashed:
+        return
+    pop = _git_safe("stash", "pop")
+    if pop is None or pop.returncode != 0:
+        clashed = _git_out("diff", "--name-only", "--diff-filter=U")
+        # Nothing but the failed pop differs from HEAD here: rules.json is
+        # restored after this call, and everything else went into the stash.
+        _git_safe("reset", "--hard", "--quiet", "HEAD")
+        named = "\n".join(f"    {path}" for path in clashed.splitlines()[:10])
+        warn("the update changed the same file(s) you had edited, so your "
+             "changes stay in the stash:\n"
+             f"{named}\n"
+             "  Get them back with `git stash pop` and merge them by hand.")
+    else:
+        ok("restored your other local changes")
+
+
 def local_version():
     if not (ROOT / ".git").exists():
         return None
@@ -1233,17 +1348,8 @@ def regenerate_skill():
     return True
 
 
-def cmd_update(cfg, args):
-    """Pull the latest dev-proxy and refresh everything that consumes it."""
-    if not (ROOT / ".git").exists():
-        die("this dev-proxy is not a git clone, so it cannot self-update")
-    info("pulling the latest dev-proxy")
-    res = _git("pull", "--ff-only")
-    if res.returncode != 0:
-        die(f"git pull failed: {(res.stderr or res.stdout).strip()}")
-    summary = (res.stdout or "").strip().splitlines()
-    if summary:
-        print("  " + summary[-1])
+def _refresh_consumers(cfg):
+    """Reload everything that holds a copy of the code we just replaced."""
     if regenerate_skill():
         ok(f"skill regenerated at {SKILL_DST}")
     # The dashboard process holds the old server code. Pure HTML changes only
@@ -1256,7 +1362,114 @@ def cmd_update(cfg, args):
     if read_pid():
         warn("the running proxy still uses the old addon code. "
              "Run `proxyctl restart` when the current capture can stop.")
+
+
+def cmd_update(cfg, args):
+    """Pull the latest dev-proxy and refresh everything that consumes it.
+
+    rules/rules.json is tracked, and the tool itself writes it, so every real
+    install has a dirty working tree. A plain `git pull --ff-only` therefore
+    aborts for exactly the people who use dev-proxy most. Carry the user's
+    rules across the merge instead of refusing, and give every other failure a
+    named class so `proxyctl status` can explain it later.
+    """
+    rules_rel = RULES_FILE.relative_to(ROOT).as_posix()
+
+    if not (ROOT / ".git").exists():
+        _update_die("no_git",
+                    "this dev-proxy is not a git clone, so it cannot self-update. "
+                    "Re-install it: git clone <url> && ./install.sh")
+
+    branch = _git_out("rev-parse", "--abbrev-ref", "HEAD")
+    upstream = _git_out("rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}")
+    if not upstream:
+        where = "a detached HEAD" if branch in ("", "HEAD") else f"branch {branch!r}"
+        _update_die("no_upstream",
+                    f"this clone is on {where}, which tracks no remote branch. "
+                    "Run `git checkout main`, then run `proxyctl update` again.")
+
+    remote = upstream.split("/")[0]
+    info(f"fetching {remote}")
+    res = _git_safe("fetch", "--quiet", remote, timeout=60)
+    if res is None or res.returncode != 0:
+        _update_die("network",
+                    f"cannot reach {remote}. Check the network and your GitHub "
+                    "access, then run `proxyctl update` again.")
+
+    ahead = _git_out("rev-list", "--count", f"{upstream}..HEAD")
+    behind = _git_out("rev-list", "--count", f"HEAD..{upstream}")
+    ahead = int(ahead) if ahead.isdigit() else 0
+    behind = int(behind) if behind.isdigit() else 0
+
+    if ahead:
+        _update_die("diverged",
+                    f"{branch} is {ahead} commit(s) ahead of {upstream}, so it cannot "
+                    "fast-forward. Push those commits or drop them, then run "
+                    "`proxyctl update` again.")
+    if not behind:
+        _record_update_fail("none")
+        if regenerate_skill():
+            ok(f"skill regenerated at {SKILL_DST}")
+        ok(f"dev-proxy is already at {local_version() or 'unknown'}")
+        return
+
+    # Save the local rules, then hand git a clean file to merge over.
+    kept_rules = None
+    before_merge = None
+    if rules_rel in _dirty_tracked():
+        try:
+            kept_rules = RULES_FILE.read_text()
+        except OSError as exc:
+            _update_die("other", f"cannot read {rules_rel}: {exc}")
+        _git_safe("checkout", "--", rules_rel)
+        before_merge = RULES_FILE.read_text() if RULES_FILE.exists() else ""
+
+    others = [path for path in _dirty_tracked() if path != rules_rel]
+    stashed = False
+    if others and getattr(args, "stash", False):
+        info(f"setting aside {len(others)} local change(s)")
+        st = _git_safe("stash", "push", "-m", "proxyctl update", "--", *others)
+        if st is None or st.returncode != 0:
+            _restore_rules(kept_rules, before_merge)
+            _update_die("dirty_tree", "git stash failed, so nothing changed.")
+        stashed = True
+    elif others:
+        _restore_rules(kept_rules, before_merge)
+        listed = "\n".join(f"    {path}" for path in others[:10])
+        more = f"\n    ... and {len(others) - 10} more" if len(others) > 10 else ""
+        _update_die("dirty_tree",
+                    "these tracked files hold local changes, so the update would "
+                    f"overwrite them:\n{listed}{more}\n"
+                    "  Commit them, or run `proxyctl update --stash` to set them "
+                    "aside and put them back afterwards.")
+
+    info(f"updating {branch}: {behind} commit(s) behind {upstream}")
+    res = _git_safe("merge", "--ff-only", upstream)
+    if res is None or res.returncode != 0:
+        _restore_rules(kept_rules, before_merge)
+        _unstash(stashed)
+        _update_die("diverged",
+                    f"cannot fast-forward {branch} to {upstream}. Fix it with git, "
+                    "then run `proxyctl update` again.")
+
+    summary = (res.stdout or "").strip().splitlines()
+    if summary:
+        print("  " + summary[-1])
+
+    # Unstash first. Its failure path resets the working tree to HEAD, which
+    # would wipe the rules we are about to restore.
+    _unstash(stashed)
+
+    if kept_rules is not None:
+        upstream_changed = _restore_rules(kept_rules, before_merge)
+        ok(f"kept your local {rules_rel}")
+        if upstream_changed:
+            warn(f"this update also changed {rules_rel}. Your version wins. "
+                 f"The new upstream version is at {UPSTREAM_RULES_FILE}.")
+
+    _refresh_consumers(cfg)
     update_check(force=True)
+    _record_update_fail("none")
     ok(f"dev-proxy is at {local_version() or 'unknown'}")
 
 
@@ -1446,6 +1659,8 @@ def main():
     sp.set_defaults(fn=cmd_setup)
 
     sp = sub.add_parser("update", help="pull the latest dev-proxy, refresh the skill and dashboard")
+    sp.add_argument("--stash", action="store_true",
+                    help="set other local changes aside, update, then put them back")
     sp.set_defaults(fn=cmd_update)
 
     sp = sub.add_parser("web", help="serve the live dashboard (flow list + inspector)")

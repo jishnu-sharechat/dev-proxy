@@ -91,6 +91,15 @@ It pulls the repo, regenerates the Claude skill, and restarts the dashboard
 server. `proxyctl status` also prints a nudge, at most once a day, when the
 clone is behind `origin/main`. See the [manual](manual.md#update-dev-proxy).
 
+Your local rules do not block it. `rules/rules.json` is tracked and the tool
+writes it, so `proxyctl update` carries your version across the merge.
+
+Another tracked file with local changes does block it. `proxyctl update` names
+the file and stops. Commit the file, or run `proxyctl update --stash`.
+
+`proxyctl status` reports the last failure and its class, so you never have to
+guess why a clone is stale.
+
 ## The mitmweb token from the log does not work.
 
 Known mitmproxy 12.2.3 issue: the printed auto-token does not match what the
