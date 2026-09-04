@@ -60,6 +60,8 @@ proxyctl device on        # route device traffic through the proxy
 proxyctl device off       # stop routing; the device talks directly again
 proxyctl app restart      # force-stop and start the app under test
 proxyctl update           # pull the latest dev-proxy and refresh everything
+proxyctl control          # the admin kill switch, as this install sees it
+proxyctl control refresh  # fetch it now, inline
 ```
 
 `proxyctl status` also checks for updates, at most once a day, and prints a
@@ -299,6 +301,37 @@ error: these tracked files hold local changes, so the update would overwrite the
 update changed the same file you edited, the pop cannot apply. Your work then
 stays in the stash and the working tree stays clean. Recover it with
 `git stash pop` and merge by hand.
+
+## The kill switch
+
+The maintainer can turn dev-proxy off for everyone by editing `control.json` on
+`main`. Your install reads it with a `git fetch` in a detached child, so no
+command ever waits on the network, there is no server involved, and there is
+nothing to sign in to.
+
+When the tool is off, `proxyctl start`, `setup`, and `restart` refuse and print
+the reason:
+
+```
+error: dev-proxy is turned off by the admin.
+  Do not retry this command.
+  reason:   a bad rule build shipped on 2026-09-03
+  contact:  jishnu.goyal@sharechat.co
+  re-check: proxyctl control refresh   (this is not a retry)
+  override: DEVPROXY_KILL_OVERRIDE=1 (recorded in var/override.log)
+```
+
+Nothing else is blocked. You can always stop a session, turn the device proxy
+off, read what you captured, and run `proxyctl update`.
+
+`proxyctl control` shows the switch as this install sees it, and when it was
+last fetched. `proxyctl control refresh` fetches it now and waits, so a refused
+user learns that the switch cleared without retrying the refused command.
+
+The switch fails open. No network, a failed fetch, a broken `control.json`, or a
+cached block older than 7 days all leave the tool working. See
+[the kill switch](control.md) for the whole document, the `drain` and `now`
+modes, and every failure mode.
 
 ### Why an update failed
 

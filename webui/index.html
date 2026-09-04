@@ -199,6 +199,25 @@
     font-size: 12px; margin-bottom: 14px;
   }
   .why b { display: block; margin-bottom: 2px; }
+
+.killbar {
+  flex-shrink: 0;
+  padding: 10px 16px;
+  background: #7f1d1d;
+  color: #fee2e2;
+  font-size: 13px;
+  line-height: 1.5;
+  border-bottom: 1px solid #991b1b;
+}
+.killbar b { color: #fff; }
+.killbar .mode {
+  font-family: ui-monospace, Menlo, monospace;
+  font-size: 11px;
+  background: rgba(255,255,255,.16);
+  border-radius: 3px;
+  padding: 1px 6px;
+  margin-left: 6px;
+}
 </style>
 </head>
 <body>
@@ -209,6 +228,8 @@
   <div class="devices" id="devices"></div>
   <div><span class="live-dot" id="dot"></span><span class="stale-note" id="staleNote"></span></div>
 </header>
+
+<div class="killbar" id="killbar" hidden></div>
 
 <div class="filters">
   <input type="text" id="fHost" placeholder="host contains…">
@@ -657,14 +678,44 @@ $("#devices").addEventListener("click", async (e) => {
   pollDevices();
 });
 
+function renderKill(text, overrideText) {
+  const bar = $("#killbar");
+  let doc = null;
+  try { doc = text ? JSON.parse(text) : null; } catch (e) { doc = null; }
+  if (!doc) { bar.hidden = true; return; }
+  // The CLI writes these keys; test/control.sh asserts they stay.
+  const stale = doc.why === "stale";
+  // Anything but an exact "drain" counts as "now", the same as the addon.
+  const now = String(doc.kill || "drain").trim().toLowerCase() !== "drain";
+  const head = stale
+    ? (doc.reason || "This dev-proxy is older than the minimum version the admin set.")
+    : "dev-proxy is turned off by the admin.";
+  const what = stale ? ""
+    : now ? "Requests that a rule would change answer 503. Response rules are skipped."
+          : "A running session is unaffected. You cannot start a new one.";
+  bar.innerHTML =
+    "<b>" + esc(head) + "</b>" +
+    "<span class=\"mode\">" + esc(stale ? "update" : (now ? "now" : "drain")) + "</span> " +
+    esc(what) +
+    (!stale && doc.reason ? " Reason: " + esc(doc.reason) + "." : "") +
+    (doc.contact ? " Contact: " + esc(doc.contact) + "." : "") +
+    (overrideText ? " <b>DEVPROXY_KILL_OVERRIDE is active on this machine.</b>" : "");
+  bar.hidden = false;
+}
+
 async function tick() {
   try {
-    const [flowText, rulesText] = await Promise.all([
+    const [flowText, rulesText, killText, overrideText] = await Promise.all([
       fetchText("../var/flows.jsonl", true),
       fetchText("../rules/rules.json"),
+      // Both absent for every normal user, so both are optional. A 404 here
+      // must not take the whole poll down with it.
+      fetchText("../var/killed", true),
+      fetchText("../var/kill_override", true),
     ]);
     flows = parseJsonl(flowText);
     try { rulesData = JSON.parse(rulesText); } catch (e) {}
+    renderKill(killText, overrideText);
     lastGoodFetch = Date.now();
     $("#dot").classList.remove("stale");
     $("#staleNote").textContent = "live";

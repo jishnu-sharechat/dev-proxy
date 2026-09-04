@@ -63,6 +63,7 @@ proxyctl rules add --json '{
 }'
 proxyctl device off                  # stop hijacking the phone when done
 proxyctl update                      # pull the latest dev-proxy
+proxyctl control                     # is the admin kill switch on?
 ```
 
 ## The Claude Code skill
