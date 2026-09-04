@@ -81,6 +81,26 @@ vanish into an unlinked inode. Use `proxyctl clear`.
 No. It holds real credentials: session tokens, auth headers, user ids. The
 directory is gitignored. Never paste flows into a public issue.
 
+## proxyctl says dev-proxy is turned off. What now?
+
+The maintainer turned it off for everyone. The message carries the reason and
+who to contact. Do not retry the command.
+
+Reading still works. `proxyctl flows`, `proxyctl show`, `proxyctl stop`, and
+`proxyctl update` are never blocked, so you can still read what you captured
+and tear the session down.
+
+`proxyctl control refresh` fetches the switch now and tells you whether it has
+cleared. That is not a retry. If you must keep working, every refusal prints an
+override. It is for a person, never for an agent, and it is recorded in
+`var/override.log`. See [the kill switch](control.md).
+
+## Can the switch lock me out when the network is down?
+
+No. It fails open. A missing cache, an unreachable remote, a broken
+`control.json`, and a cached block older than 7 days all leave the tool
+working. Only a block that was actually fetched, and is recent, stops anything.
+
 ## How do I update dev-proxy?
 
 ```bash

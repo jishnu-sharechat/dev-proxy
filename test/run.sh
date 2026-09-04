@@ -16,6 +16,9 @@ green() { printf '\033[32m%s\033[0m\n' "$1"; }
 red()   { printf '\033[31m%s\033[0m\n' "$1"; }
 
 check() { # check <name> <expected-substring> <actual>
+  if [[ -z "$2" ]]; then
+    red   "  FAIL  $1 (empty expectation)"; FAIL=$((FAIL+1)); return
+  fi
   if [[ "$3" == *"$2"* ]]; then
     green "  PASS  $1"; PASS=$((PASS+1))
   else
@@ -223,6 +226,88 @@ import json,pathlib
 ids=[json.loads(l)['id'] for l in pathlib.Path('$WORK/var/flows.jsonl').read_text().splitlines() if l.strip()]
 burst=[json.loads(l)['id'] for l in pathlib.Path('$WORK/var/flows.jsonl').read_text().splitlines() if 'burst' in l]
 print('unique' if len(ids)==len(set(ids)) and len(burst)==10 and min(burst)==1 else f'dupes or missing: {sorted(ids)}')" 2>&1)"
+
+# 19. `kill: now` reaches a running proxy
+# The marker is planted WITHOUT touching rules.json on purpose. Config.load()
+# returns early when the rules mtime is unchanged, so a control check placed
+# inside it would never fire. A test that rewrites the rules first would pass
+# against that broken implementation.
+mtime()   { python3 -c 'import os,sys;print(os.stat(sys.argv[1]).st_mtime_ns)' "$1"; }
+marker()  { printf '%s' "$1" > "$WORK/var/killed.new"; mv "$WORK/var/killed.new" "$WORK/var/killed"; sleep 0.4; }
+unmark()  { rm -f "$WORK/var/killed" "$WORK/var/kill_override"; sleep 0.4; }
+PAY='{"amount":50000,"userId":"real-user"}'
+pay()     { p -X POST -H 'content-type: application/json' -d "$PAY" "$@" "$BASE/safepay"; }
+echo '{"mocked":true}' > "$WORK/maps/k.json"
+rules '{"capture":{},"rules":[
+  {"id":"kt","match":{"path":"/killme"},   "action":{"type":"map_local","file":"maps/k.json"}},
+  {"id":"kr","match":{"path":"^/old"},     "action":{"type":"map_remote","replace":{"from":"/old","to":"/new"}}},
+  {"id":"kb","match":{"path":"/killblock"},"action":{"type":"block","mode":"kill"}},
+  {"id":"kj","match":{"path":"/killpatch"},"action":{"type":"json_patch","set":{"data.experiments.newFeed":true}}},
+  {"id":"ks","match":{"path":"/safepay"},  "actions":[{"type":"set_header","request":{"X-Injected":"sandbox"}},
+                                                      {"type":"json_patch","target":"request","set":{"amount":0}}]}]}'
+check "the mock works before the kill"        '"mocked":true'       "$(p $BASE/killme)"
+check "map_remote works before the kill"      '"path": "/newpath"'  "$(p $BASE/oldpath)"
+check "the response patch works before the kill" '"newFeed": true'  "$(p $BASE/killpatch)"
+OUT="$(pay)"
+check "the request patch works before the kill"  'amount\": 0'      "$OUT"
+check "the request header works before the kill" '"seen": "sandbox"' "$OUT"
+
+RULES_MTIME_BEFORE="$(mtime "$WORK/rules/rules.json")"
+marker '{"why":"off","kill":"now","reason":"a bad build","contact":"ops@example.com"}'
+check "a killed map_local answers 503"   "503" "$(p -o /dev/null -w '%{http_code}' $BASE/killme)"
+check "the 503 says why"                 "turned off by the admin" "$(p $BASE/killme)"
+check "the 503 carries the reason"       "a bad build"             "$(p $BASE/killme)"
+check "it never serves the mock"         "no-mock" \
+  "$(p $BASE/killme | grep -q mocked && echo served-mock || echo no-mock)"
+check "a killed map_remote answers 503"  "503" "$(p -o /dev/null -w '%{http_code}' $BASE/oldpath)"
+check "and never reaches the original target" "no-origin" \
+  "$(p $BASE/oldpath | grep -q '"path"' && echo reached-origin || echo no-origin)"
+check "a killed block answers 503"       "503" "$(p -o /dev/null -w '%{http_code}' $BASE/killblock)"
+check "and never reaches the target"     "no-origin" \
+  "$(p $BASE/killblock | grep -q '"ok"' && echo reached-origin || echo no-origin)"
+# The rule that neuters a payment must refuse, never pass the real payload on.
+check "a killed request rewrite answers 503" "503" "$(pay -o /dev/null -w '%{http_code}')"
+check "and the real payload never leaves"    "no-origin" \
+  "$(pay | grep -q '"got"' && echo reached-origin || echo no-origin)"
+# A response-only rule is skipped, not refused: the origin already answered.
+OUT="$(p $BASE/killpatch)"
+check "a killed response rule is not refused"  '"ok": true'       "$OUT"
+check "and its action does not fire"           '"newFeed": false' "$OUT"
+check "a request with no rule still works"     '"path": "/echo"'  "$(p $BASE/echo)"
+check "rules.json was never touched"           "$RULES_MTIME_BEFORE" "$(mtime "$WORK/rules/rules.json")"
+sleep 1
+check "the refusal is tagged on the flow"      "kt:killed"        "$(grep '/killme'    "$WORK/var/flows.jsonl" | tail -1)"
+check "the skipped rule is tagged on the flow" "kj:killed_skip"   "$(grep '/killpatch' "$WORK/var/flows.jsonl" | tail -1)"
+
+# 19b. a hand-typed mode fails towards refusing, never towards passing through
+marker '{"why":"off","kill":"NOW","reason":"typo"}'
+check "kill=NOW still refuses"        "503" "$(p -o /dev/null -w '%{http_code}' $BASE/killme)"
+marker '{"why":"off","kill":"immediate","reason":"typo"}'
+check "an unknown mode still refuses" "503" "$(p -o /dev/null -w '%{http_code}' $BASE/killme)"
+
+# 19c. a marker older than 7 days no longer stops anything
+OLD="$(python3 -c 'import time;print(int(time.time()-8*86400))')"
+marker "{\"why\":\"off\",\"kill\":\"now\",\"reason\":\"old\",\"fetched_at\":$OLD}"
+check "an expired marker lets the mock serve" '"mocked":true' "$(p $BASE/killme)"
+
+# 19d. the override file releases a running proxy
+marker '{"why":"off","kill":"now","reason":"fresh"}'
+check "fresh again, it refuses"        "503" "$(p -o /dev/null -w '%{http_code}' $BASE/killme)"
+touch "$WORK/var/kill_override"; sleep 0.4
+check "the override file lets the mock serve" '"mocked":true' "$(p $BASE/killme)"
+rm -f "$WORK/var/kill_override"; sleep 0.4
+check "removing it refuses again"      "503" "$(p -o /dev/null -w '%{http_code}' $BASE/killme)"
+
+# 20. un-killing restores the rules with no restart and no rules edit
+unmark
+check "the mock works again"           '"mocked":true' "$(p $BASE/killme)"
+check "rules.json still untouched"     "$RULES_MTIME_BEFORE" "$(mtime "$WORK/rules/rules.json")"
+
+# 21. `drain` leaves a running session alone
+marker '{"why":"off","kill":"drain","reason":"draining"}'
+check "drain does not stop the mock"   '"mocked":true' "$(p $BASE/killme)"
+unmark
+rules '{"capture":{},"rules":[]}'
 
 echo
 if [[ $FAIL -eq 0 ]]; then

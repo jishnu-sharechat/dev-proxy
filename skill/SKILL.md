@@ -27,6 +27,31 @@ run `proxyctl device on`. If HTTPS rows show `client TLS failed`, the CA is not
 installed. Tell the user to run `proxyctl cert` and do the 4 taps. You cannot do
 those taps. Android blocks adb from writing to the user CA store.
 
+## If a command says dev-proxy is turned off
+
+The maintainer can turn dev-proxy off for everyone. A refusal looks like this:
+
+```
+error: dev-proxy is turned off by the admin.
+  Do not retry this command.
+  reason:   a bad rule build shipped on 2026-09-03
+  contact:  someone@example.com
+  re-check: proxyctl control refresh   (this is not a retry)
+  override: DEVPROXY_KILL_OVERRIDE=1 (recorded in var/override.log)
+```
+
+**Stop.** Do not retry the command, and do not try another way in. Tell the user
+what the reason line says and who to contact. If the user asks whether the
+switch has cleared, run `proxyctl control refresh` once. That command fetches
+the switch and is not a retry.
+
+**Never set `DEVPROXY_KILL_OVERRIDE`.** The override is for a person, in their
+own terminal. Do not suggest it, and do not run a command with it.
+
+Reading commands still work while the tool is off. `proxyctl flows`,
+`proxyctl show`, `proxyctl stop`, and `proxyctl update` are never blocked, so
+you can still show the user what was captured and tear the session down.
+
 ## Read traffic
 
 Do not paste whole payloads into the chat. Filter first, then open one body.

@@ -27,6 +27,9 @@ VAR = ROOT / "var"
 FLOWS_FILE = VAR / "flows.jsonl"
 BODIES = VAR / "bodies"
 READY_FILE = VAR / "ready"
+KILLED_FILE = VAR / "killed"
+KILL_OVERRIDE_FILE = VAR / "kill_override"
+KILL_MAX_AGE = 7 * 86400  # the same clock as CONTROL_MAX_AGE in bin/proxyctl
 
 PREVIEW_CHARS = 600
 TEXTUAL = (
@@ -144,6 +147,104 @@ class Config:
         log.info("dev-proxy: loaded %d active rule(s)", len(self.rules))
 
 
+def _request_phase(action: dict) -> bool:
+    """True when an action decides where a request goes, or what it carries.
+
+    Under `kill: now` a rule with such an action is refused with 503 instead of
+    skipped. The engineer set it so the real target never sees the real
+    payload. Skipping it would send exactly that payload, which is the one
+    thing a kill must never do. A response-only action is skipped instead: the
+    origin has already answered the real request, so nothing moves.
+    """
+    kind = action.get("type")
+    if kind in ("map_local", "map_remote", "block"):
+        return True
+    if kind == "set_header":
+        return bool(action.get("request") or action.get("remove_request"))
+    if kind in ("body_replace", "json_patch"):
+        return action.get("target", "response") == "request"
+    return False
+
+
+def _kill_mode(value) -> str:
+    """Normalise the `kill` field. Anything unknown counts as `now`.
+
+    control.json is hand-edited under pressure. A typo must fail towards the
+    mode that refuses traffic, never towards the one that lets it through.
+    """
+    mode = str(value or "drain").strip().lower()
+    if mode not in ("drain", "now"):
+        log.error("dev-proxy: unknown kill mode %r in var/killed, treating it as now", value)
+        return "now"
+    return mode
+
+
+class Control:
+    """The admin kill switch, read from two files that proxyctl writes.
+
+    var/killed carries the verdict. var/kill_override exists while a person
+    started this session with DEVPROXY_KILL_OVERRIDE=1; the addon cannot read
+    that shell's environment, so proxyctl hands it a file instead.
+
+    This is deliberately not part of Config.load(). That method returns early
+    when rules.json's mtime is unchanged, which is almost every request, so a
+    check placed inside it would never see a kill that lands mid-session.
+    """
+
+    def __init__(self):
+        self.mtime = -1.0
+        self.mode = None       # None, "drain", or "now"
+        self.why = ""          # "off" or "stale"
+        self.reason = ""
+        self.fetched_at = 0.0
+        self.expired = False
+        self.override = False
+        self.load()
+
+    def load(self):
+        self.override = KILL_OVERRIDE_FILE.exists()
+        try:
+            mtime = KILLED_FILE.stat().st_mtime
+        except OSError:
+            if self.mode is not None:
+                log.warning("dev-proxy: the kill switch cleared, rules apply again")
+            self.mtime, self.mode, self.why, self.reason = -1.0, None, "", ""
+            self.fetched_at, self.expired = 0.0, False
+            return
+        if mtime != self.mtime:
+            self.mtime = mtime
+            try:
+                doc = json.loads(KILLED_FILE.read_text() or "{}")
+            except (json.JSONDecodeError, OSError):
+                doc = {}
+            if not isinstance(doc, dict):
+                doc = {}
+            mode = _kill_mode(doc.get("kill"))
+            why = doc.get("why") or "off"
+            reason = doc.get("reason") or ""
+            try:
+                self.fetched_at = float(doc.get("fetched_at") or doc.get("at") or 0)
+            except (TypeError, ValueError):
+                self.fetched_at = 0.0
+            if (mode, why, reason) != (self.mode, self.why, self.reason):
+                log.warning("dev-proxy: the admin turned the tool off (%s, %s): %s",
+                            why, mode, reason or "no reason given")
+            self.mode, self.why, self.reason = mode, why, reason
+        # A marker must not outlive the repo that set it. proxyctl removes an
+        # expired one on its next command; this covers a proxy that keeps
+        # running while nobody types a command. A marker with no clock never
+        # expires, because there is nothing to judge it by.
+        expired = bool(self.fetched_at) and time.time() - self.fetched_at > KILL_MAX_AGE
+        if expired and not self.expired:
+            log.warning("dev-proxy: the kill switch is older than 7 days, rules apply again")
+        self.expired = expired
+
+    @property
+    def stops_traffic(self):
+        """True only for a fresh `now` with no override. `drain` leaves a running session alone."""
+        return self.mode == "now" and not self.expired and not self.override
+
+
 def _match(rule: dict, flow: http.HTTPFlow) -> bool:
     m = rule.get("match") or {}
     req = flow.request
@@ -195,6 +296,7 @@ def _one_match(pat: str, text: str) -> bool:
 class DevProxy:
     def __init__(self):
         self.cfg = Config()
+        self.control = Control()
         self.counter = self._last_id()
         # True while the id sequence has been reset for a missing flow log and
         # no entry has been written yet. Guards against a burst of requests
@@ -241,6 +343,7 @@ class DevProxy:
 
     async def request(self, flow: http.HTTPFlow):
         self.cfg.load()
+        self.control.load()
         if not FLOWS_FILE.exists():
             # `proxyctl clear` removed the log. Restart the id sequence so ids
             # stay short, and so they line up with the body files on disk.
@@ -261,6 +364,10 @@ class DevProxy:
         flow.metadata["dp_original_host"] = flow.request.pretty_host
         flow.metadata["dp_original_url"] = flow.request.pretty_url
 
+        if self.control.stops_traffic:
+            self._killed_request(flow)
+            return
+
         for rule in self.cfg.rules:
             if not _match(rule, flow):
                 continue
@@ -271,7 +378,19 @@ class DevProxy:
 
     async def response(self, flow: http.HTTPFlow):
         self.cfg.load()
-        if flow.metadata.get("dp_served_local"):
+        self.control.load()
+        if flow.metadata.get("dp_served_local") or flow.metadata.get("dp_killed"):
+            self._record(flow)
+            return
+        if self.control.stops_traffic:
+            # The origin already answered the real request, so skipping the
+            # response actions moves no traffic. Tag every skipped rule: a flow
+            # that looks untouched sends the engineer to debug the match
+            # pattern instead of the switch.
+            for rule in self.cfg.rules:
+                if _match(rule, flow):
+                    tag = rule.get("id") or rule.get("name") or "rule"
+                    flow.metadata["dp_rules"].append(f"{tag}:killed_skip")
             self._record(flow)
             return
         for rule in self.cfg.rules:
@@ -280,6 +399,38 @@ class DevProxy:
             for action in _as_list(rule.get("action") or rule.get("actions") or []):
                 await self._apply_response_action(rule, action, flow)
         self._record(flow)
+
+    def _killed_request(self, flow: http.HTTPFlow):
+        """Refuse a request that a rule would have changed, with a 503.
+
+        Passing it through would be worse than refusing. A `map_remote` rule
+        aimed at staging would start delivering live writes to production the
+        moment the switch flipped, and a `json_patch` that zeroes an amount
+        would stop zeroing it. A request that no rule touches is left alone:
+        dev-proxy was never changing it. A rule with response-side actions
+        only is left for response(), which skips them and tags the flow.
+        """
+        for rule in self.cfg.rules:
+            if not _match(rule, flow):
+                continue
+            actions = _as_list(rule.get("action") or rule.get("actions") or [])
+            if not any(_request_phase(a) for a in actions):
+                continue
+            tag = rule.get("id") or rule.get("name") or "rule"
+            body = (
+                "dev-proxy is turned off by the admin, so this rule did not run.\n"
+                + (f"reason: {self.control.reason}\n" if self.control.reason else "")
+            )
+            flow.response = http.Response.make(
+                503, body.encode(),
+                {"Content-Type": "text/plain; charset=utf-8",
+                 "X-Dev-Proxy": "killed"},
+            )
+            flow.metadata["dp_rules"].append(f"{tag}:killed")
+            # response() must not touch this 503, even if the switch clears in
+            # the sub-millisecond gap between the two hooks.
+            flow.metadata["dp_killed"] = True
+            return
 
     def error(self, flow: http.HTTPFlow):
         if isinstance(flow, http.HTTPFlow):

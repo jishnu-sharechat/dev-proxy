@@ -58,6 +58,18 @@ redirects `HOME` and `GIT_CONFIG_GLOBAL`, so a run cannot touch your installed
 skill or your git config. It needs no device and no network. Takes about 5
 seconds.
 
+The kill switch has one too:
+
+```bash
+./test/control.sh
+```
+
+Same shape: a real bare repo, a real `control.json` pushed to it, and the real
+CLI. The clone gets a scratch port and a fake `adb`, so a live session on 8080
+and a real phone are never touched. It needs no device and no network. Takes
+about a minute. The addon side of the switch lives in `test/run.sh`, because it
+needs a live proxy.
+
 If you touch device or certificate handling, that path needs a real phone and the
 script skips it. Say so in your PR, and paste the output of:
 

@@ -1,7 +1,15 @@
 # Captured traffic. Never commit this.
 # Real flows carry live session cookies and auth tokens from whatever device
 # you were pointing at the proxy. Treat var/ as radioactive.
+#
+# Two files here are special: var/killed and var/kill_override carry the kill
+# switch to the addon. It only stats and reads them, never holds them open, so
+# they are the two documented exceptions to "never unlink a file under var/
+# while the proxy runs".
 var/
+
+# Temp files from the atomic writers.
+*.tmp
 
 # Local machine config: absolute paths, port choices, generated web password.
 # Copy config.example.json instead.

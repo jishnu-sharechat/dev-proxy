@@ -62,6 +62,12 @@ Starts the proxy, wires the device (`adb reverse` plus the device's global
 HTTP proxy), and pushes the CA certificate. It stops there on purpose — the
 next step needs a human.
 
+If `proxyctl setup` says `dev-proxy is turned off by the admin`, stop. The
+maintainer turned the tool off for everyone. Tell the user the reason and the
+contact from the message, and do not retry. `proxyctl control refresh` fetches
+the switch again; that is not a retry. Never set `DEVPROXY_KILL_OVERRIDE`
+yourself. See `docs/control.md`.
+
 ## Hand off the 4 manual taps
 
 Tell the user: Downloads → `mitmproxy-ca.crt` → OK → "Install anyway".

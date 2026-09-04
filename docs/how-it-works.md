@@ -111,6 +111,12 @@ repo path substituted. Claude runs the same CLI you run by hand.
 | `var/addon.log` | Rule warnings, e.g. a `json_patch` that did not apply |
 | `var/ready` | Written when the addon is loaded; `proxyctl start` waits for it |
 | `var/update_check.json` | The cached once-a-day update check |
+| `var/control_check.json` | The cached kill switch, and when it was last fetched |
+| `var/killed` | Present while the switch is off; the addon and the dashboard read it |
+| `var/kill_override` | Present while a session started with `DEVPROXY_KILL_OVERRIDE=1` runs |
+| `var/beacon.log` | What the detached switch fetch did |
+| `var/override.log` | One line per kill-switch override |
+| `control.json` | The kill switch, tracked on `main`. See [the kill switch](control.md) |
 | `rules/rules.json` | The rules and the capture filter |
 | `maps/` | Mapping files served by `map_local` rules |
 
@@ -119,4 +125,6 @@ directory is gitignored. Keep it that way, and never paste flows into a
 public issue.
 
 Do not `rm` files in `var/` while the proxy runs. The process holds them
-open, so writes vanish into an unlinked inode. Use `proxyctl clear`.
+open, so writes vanish into an unlinked inode. Use `proxyctl clear`. The two
+exceptions are `var/killed` and `var/kill_override`: the addon only stats and
+reads them, and `proxyctl` writes and removes them on its own.

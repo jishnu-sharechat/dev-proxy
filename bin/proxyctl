@@ -43,6 +43,23 @@ WEB_PID_FILE = VAR / "webui.pid"
 WEB_LOG_FILE = VAR / "webui.log"
 UPDATE_STAMP = VAR / "update_check.json"
 UPSTREAM_RULES_FILE = VAR / "rules.upstream.json"
+CONTROL_FILE = ROOT / "control.json"        # the tracked copy; `proxyctl control` lints it
+CONTROL_CACHE = VAR / "control_check.json"  # the fetched copy the CLI decides from
+CONTROL_REF = "refs/dev-proxy/control"      # a private ref: the beacon never takes the
+                                            # origin/main lock away from `update`
+BEACON_LOG = VAR / "beacon.log"
+BEACON_LOG_CAP = 256 * 1024
+OVERRIDE_LOG = VAR / "override.log"
+# The addon reads these two. It only stats and reads them, never holds them
+# open, which is why they are the two documented exceptions to "never unlink
+# a file under var/ while the proxy runs".
+KILLED_FILE = VAR / "killed"
+KILL_OVERRIDE_FILE = VAR / "kill_override"
+
+CONTROL_TTL = 900            # refresh the switch at most every 15 minutes
+CONTROL_FORCE_FLOOR = 30     # a refusal or `status` refreshes at most this often
+CONTROL_MAX_AGE = 7 * 86400  # a cached "off" older than this stops blocking
+KILL_MODES = ("drain", "now")
 SKILL_SRC = ROOT / "skill" / "SKILL.md"
 SKILL_DST = Path.home() / ".claude" / "skills" / "dev-proxy" / "SKILL.md"
 
@@ -168,6 +185,15 @@ def read_pid():
 
 
 def cmd_start(cfg, args):
+    # DEVPROXY_KILL_OVERRIDE passed the gate in main(). The addon cannot read
+    # this shell's environment, so hand it a file. A start without the override
+    # removes the file an earlier one left, so an override never outlives the
+    # session it was typed for.
+    if _override_setting() is True:
+        VAR.mkdir(parents=True, exist_ok=True)
+        _atomic_write_text(KILL_OVERRIDE_FILE, json.dumps({"at": time.time()}))
+    else:
+        KILL_OVERRIDE_FILE.unlink(missing_ok=True)
     if read_pid():
         warn(f"proxy already runs on port {cfg['port']} (pid {read_pid()})")
         return
@@ -315,6 +341,7 @@ def cmd_status(cfg, args):
     if upd and upd.get("update_fail") not in (None, "none"):
         warn(f"the last `proxyctl update` failed: {upd['update_fail']}. "
              "Run `proxyctl update` to see why.")
+    _control_notice()
 
 
 # ------------------------------------------------------------------ device
@@ -741,10 +768,17 @@ def read_rules():
 
 
 def _atomic_write_text(path, text):
-    """Write a file the addon may read at any moment, without a torn read."""
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(text)
-    tmp.replace(path)
+    """Write a file the addon may read at any moment, without a torn read.
+
+    The temp name carries the pid. Two proxyctl processes at once are normal,
+    and a shared temp name let them write over each other's half-written file.
+    """
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_text(text)
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def write_rules(data):
@@ -1193,22 +1227,22 @@ def cmd_web(cfg, args):
         subprocess.run(["open", url])
 
 
-def _git(*a, timeout=None):
+def _git(*a, timeout=None, env=None):
     return subprocess.run(["git", "-C", str(ROOT), *a],
-                          capture_output=True, text=True, timeout=timeout)
+                          capture_output=True, text=True, timeout=timeout, env=env)
 
 
-def _git_safe(*a, timeout=None):
+def _git_safe(*a, timeout=None, env=None):
     """_git that survives a hang or a missing binary. Returns None on failure."""
     try:
-        return _git(*a, timeout=timeout)
+        return _git(*a, timeout=timeout, env=env)
     except (subprocess.TimeoutExpired, OSError):
         return None
 
 
-def _git_out(*a, timeout=None):
+def _git_out(*a, timeout=None, env=None):
     """Stdout of a git command, or "" when it fails. Never raises."""
-    res = _git_safe(*a, timeout=timeout)
+    res = _git_safe(*a, timeout=timeout, env=env)
     return (res.stdout or "").strip() if res and res.returncode == 0 else ""
 
 
@@ -1296,6 +1330,418 @@ def _unstash(stashed):
              "  Get them back with `git stash pop` and merge them by hand.")
     else:
         ok("restored your other local changes")
+
+
+# ------------------------------------------------------------------ control
+#
+# The admin kill switch: one tracked file, control.json on origin/main, read
+# with a git fetch in a detached child. var/control_check.json caches the
+# fetched document; the CLI decides from that cache and never from the
+# network. var/killed carries the verdict to the addon and the dashboard.
+# docs/control.md holds the whole picture.
+
+
+def _read_json(path):
+    """A JSON object from a file, or {} for anything else. Never raises."""
+    try:
+        data = json.loads(path.read_text() or "{}")
+    except (json.JSONDecodeError, OSError, UnicodeDecodeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _num(value):
+    try:
+        return float(value or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _ago(seconds):
+    if seconds < 90:
+        return f"{int(seconds)} s"
+    if seconds < 5400:
+        return f"{int(seconds // 60)} min"
+    if seconds < 172800:
+        return f"{seconds / 3600:.1f} h"
+    return f"{seconds / 86400:.1f} d"
+
+
+def _control_cache():
+    """The last control document we fetched, plus when we tried."""
+    return _read_json(CONTROL_CACHE)
+
+
+def _write_control_cache(stamp):
+    try:
+        VAR.mkdir(parents=True, exist_ok=True)
+        _atomic_write_text(CONTROL_CACHE, json.dumps(stamp))
+    except OSError:
+        pass
+
+
+def _beacon_note(msg):
+    """One line in var/beacon.log. The beacon runs detached; this is its voice."""
+    try:
+        VAR.mkdir(parents=True, exist_ok=True)
+        with BEACON_LOG.open("a") as fh:
+            fh.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}\n")
+    except OSError:
+        pass
+
+
+def _git_env_quiet():
+    """An environment in which git never stops to ask for a credential."""
+    env = dict(os.environ, GIT_TERMINAL_PROMPT="0", GIT_ASKPASS="true", SSH_ASKPASS="")
+    env.setdefault("GIT_SSH_COMMAND", "ssh -oBatchMode=yes")
+    return env
+
+
+def _kill_mode(value):
+    """Normalise the `kill` field. Anything unknown counts as `now`.
+
+    control.json is hand-edited under pressure. A typo must fail towards the
+    mode that refuses traffic, never towards the one that lets it through.
+    """
+    mode = str(value or "drain").strip().lower()
+    return mode if mode in KILL_MODES else "now"
+
+
+CONTROL_KEYS = ("enabled", "kill", "reason", "contact", "min_version", "notice")
+
+
+def _control_problems(doc):
+    """What is wrong with a control document. Empty when it is clean.
+
+    `proxyctl control` prints these for the fetched copy and for the tracked
+    copy in this clone, so a maintainer sees a typo before it ships.
+    """
+    if not isinstance(doc, dict):
+        return ["the document is not a JSON object"]
+    problems = []
+    if "enabled" in doc and not isinstance(doc["enabled"], bool):
+        problems.append(f'"enabled" must be true or false, not {doc["enabled"]!r}')
+    kill = doc.get("kill")
+    if kill is not None and str(kill).strip().lower() not in KILL_MODES:
+        problems.append(f'"kill" must be "drain" or "now", not {kill!r}. It counts as "now".')
+    floor = doc.get("min_version")
+    if floor and not re.fullmatch(r"[0-9a-f]{7,40}", str(floor)):
+        problems.append(f'"min_version" must be a commit sha, not {floor!r}. It is ignored.')
+    for key in doc:
+        if key not in CONTROL_KEYS:
+            problems.append(f'"{key}" is not a control key. This version ignores it.')
+    return problems
+
+
+def _control_refresh():
+    """Fetch control.json from origin/main, then bring the marker in line.
+
+    Runs inside the detached beacon, or inline for `proxyctl control refresh`.
+    Every failure keeps the last good document and its clock. A failed fetch
+    must not renew `fetched_at`: that clock is what lets a cached "off" expire
+    when the repo has gone away.
+    """
+    stamp = _control_cache()
+    stamp["tried_at"] = time.time()
+    _write_control_cache(stamp)
+    if not (ROOT / ".git").exists():
+        return _control_sync()
+    # A private ref. `proxyctl update` and the update nudge both fetch
+    # origin/main, and a beacon that wrote the same ref lost the lock race and
+    # made `update` report a false network failure.
+    res = _git_safe("fetch", "--quiet", "--no-write-fetch-head", "--refmap=",
+                    "origin", f"+refs/heads/main:{CONTROL_REF}",
+                    timeout=15, env=_git_env_quiet())
+    if res is None or res.returncode != 0:
+        lines = (res.stderr or "").strip().splitlines() if res else []
+        why = lines[-1] if lines else "timed out, or git is missing"
+        _beacon_note(f"fetch failed, keeping the cached document: {why[:200]}")
+        return _control_sync()
+    raw = _git_out("show", f"{CONTROL_REF}:control.json")
+    doc = {}
+    if raw:
+        try:
+            doc = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            _beacon_note(f"control.json on origin/main is not valid JSON ({exc}). "
+                         "Treating it as enabled.")
+            doc = {}
+    if not isinstance(doc, dict):
+        doc = {}
+    problems = _control_problems(doc)
+    for problem in problems:
+        _beacon_note(f"control.json on origin/main: {problem}")
+    now = time.time()
+    _write_control_cache({"tried_at": now, "fetched_at": now, "doc": doc,
+                          "problems": problems})
+    return _control_sync()
+
+
+def _version_too_old(min_version):
+    """True only when this clone sits on the shipped line and is behind it.
+
+    A feature branch is never judged. It may hold newer code than the floor,
+    and the fix the refusal names (`proxyctl update`) cannot run there. Every
+    case git cannot judge allows.
+    """
+    if not min_version or not (ROOT / ".git").exists():
+        return False
+    if not re.fullmatch(r"[0-9a-f]{7,40}", str(min_version)):
+        return False
+
+    def ancestor(a, b):
+        res = _git_safe("merge-base", "--is-ancestor", a, b, timeout=5)
+        if res is None or res.returncode not in (0, 1):
+            return None
+        return res.returncode == 0
+
+    # The floor must be a real commit on the shipped line.
+    if ancestor(min_version, CONTROL_REF) is not True:
+        return False
+    if ancestor(min_version, "HEAD") is not False:
+        return False
+    # HEAD must be purely behind: no local commit the shipped line lacks.
+    return _git_out("rev-list", "--count", f"{CONTROL_REF}..HEAD", timeout=5) == "0"
+
+
+def _control_block(doc, fetched_at):
+    """Decide whether this install must stop. Returns (reason, doc).
+
+    reason is None to allow, "off" for the kill switch, or "stale" for a
+    version floor. Every uncertain case allows.
+    """
+    if not isinstance(doc, dict):
+        return None, {}
+    if doc.get("enabled", True) is False:
+        # A cached "off" must not outlive the repo that set it.
+        if time.time() - _num(fetched_at) > CONTROL_MAX_AGE:
+            return None, doc
+        return "off", doc
+    if _version_too_old(doc.get("min_version")):
+        return "stale", doc
+    return None, doc
+
+
+def control_state():
+    """The current verdict, from the cache only. Never touches the network."""
+    stamp = _control_cache()
+    return _control_block(stamp.get("doc"), stamp.get("fetched_at"))
+
+
+def _marker_doc(reason, doc, fetched_at):
+    """What var/killed must say for this verdict."""
+    if reason == "stale":
+        # A version floor asks for an update. It never stops a running session.
+        return {"why": "stale", "kill": "drain",
+                "reason": "this install is older than the minimum version the "
+                          "admin set. Run `proxyctl update`.",
+                "contact": doc.get("contact") or "", "fetched_at": fetched_at}
+    return {"why": "off", "kill": _kill_mode(doc.get("kill")),
+            "reason": doc.get("reason") or "", "contact": doc.get("contact") or "",
+            "fetched_at": fetched_at}
+
+
+def _control_sync():
+    """Bring var/killed in line with the cached verdict. Returns (reason, doc).
+
+    The marker follows the verdict, never the fetch outcome. A cached "off"
+    that expired, or a floor that an update satisfied, must release the addon
+    on the next command even when the network is gone. The file is rewritten
+    only when its content changes, so its mtime stays still and the addon does
+    not reload it on every command.
+    """
+    stamp = _control_cache()
+    reason, doc = _control_block(stamp.get("doc"), stamp.get("fetched_at"))
+    try:
+        if reason is None:
+            KILLED_FILE.unlink(missing_ok=True)
+            return None, doc
+        want = _marker_doc(reason, doc, _num(stamp.get("fetched_at")))
+        have = {k: v for k, v in _read_json(KILLED_FILE).items() if k != "at"}
+        if have != want:
+            VAR.mkdir(parents=True, exist_ok=True)
+            _atomic_write_text(KILLED_FILE, json.dumps(dict(want, at=time.time())))
+    except OSError:
+        pass
+    return reason, doc
+
+
+# Commands that start or restart interception. A kill blocks these and nothing
+# else: a user must always be able to tear down, read what they captured, and
+# run `update` to recover.
+KILL_BLOCKS = {
+    "start": None,          # None means the whole command
+    "setup": None,
+    "restart": None,
+    # `proxyctl mqtt` ships in #40. This entry is inert until that lands, and
+    # it matches that parser: a positional `action` with "broker" among the
+    # choices.
+    "mqtt": {"broker"},
+}
+
+OVERRIDE_ON = ("1", "true", "yes", "on")
+
+
+def _override_setting():
+    """True when DEVPROXY_KILL_OVERRIDE is on, None when unset, else the raw value."""
+    raw = os.environ.get("DEVPROXY_KILL_OVERRIDE")
+    if raw is None or not raw.strip():
+        return None
+    return True if raw.strip().lower() in OVERRIDE_ON else raw
+
+
+def _log_override(cmd, reason, doc):
+    """Keep the promise the refusal makes: an override leaves a record."""
+    try:
+        VAR.mkdir(parents=True, exist_ok=True)
+        with OVERRIDE_LOG.open("a") as fh:
+            fh.write(json.dumps({
+                "at": time.strftime("%Y-%m-%d %H:%M:%S"), "cmd": cmd, "block": reason,
+                "reason": doc.get("reason") or "", "version": local_version(),
+            }) + "\n")
+    except OSError:
+        pass
+
+
+def _kill_message(reason, doc):
+    contact = doc.get("contact") or "the dev-proxy maintainer"
+    if reason == "stale":
+        return ("this dev-proxy is too old to run. The admin set a minimum version.\n"
+                "  Do not retry this command.\n"
+                "  fix:      proxyctl update   (on a branch: git checkout main first)\n"
+                f"  contact:  {contact}\n"
+                "  override: DEVPROXY_KILL_OVERRIDE=1 (recorded in var/override.log)")
+    why = doc.get("reason") or "no reason given"
+    return ("dev-proxy is turned off by the admin.\n"
+            "  Do not retry this command.\n"
+            f"  reason:   {why}\n"
+            f"  contact:  {contact}\n"
+            "  re-check: proxyctl control refresh   (this is not a retry)\n"
+            "  override: DEVPROXY_KILL_OVERRIDE=1 (recorded in var/override.log)")
+
+
+def _control_gate(args):
+    """Refuse the commands that start interception while the tool is off."""
+    cmd = getattr(args, "cmd", None)
+    if cmd not in KILL_BLOCKS:
+        return
+    actions = KILL_BLOCKS[cmd]
+    if actions is not None and getattr(args, "action", None) not in actions:
+        return
+    reason, doc = _control_sync()
+    if reason is None:
+        return
+    override = _override_setting()
+    if override is True:
+        _log_override(cmd, reason, doc)
+        warn("dev-proxy is turned off by the admin. DEVPROXY_KILL_OVERRIDE=1 is set, "
+             "so this runs anyway. The override is recorded in var/override.log.")
+        return
+    if override is not None:
+        warn(f"DEVPROXY_KILL_OVERRIDE is set to {override!r}, which is not an "
+             "override. The override is DEVPROXY_KILL_OVERRIDE=1.")
+    # Refresh before we exit. `start` is the command most likely to be retried,
+    # and without this it could never learn that the switch was cleared.
+    _spawn_beacon(force=True)
+    die(_kill_message(reason, doc))
+
+
+def _control_notice():
+    """Print the admin's notice, and any block, without refusing anything."""
+    reason, doc = _control_sync()
+    if doc.get("notice"):
+        info(doc["notice"])
+    if reason == "off":
+        warn(f"dev-proxy is turned off by the admin: "
+             f"{doc.get('reason') or 'no reason given'}. "
+             "Re-check now with `proxyctl control refresh`.")
+        _spawn_beacon(force=True)
+    elif reason == "stale":
+        warn("this dev-proxy is older than the minimum version the admin set. "
+             "Run `proxyctl update`.")
+    if reason is not None and KILL_OVERRIDE_FILE.exists():
+        warn("DEVPROXY_KILL_OVERRIDE is active for the running proxy session.")
+
+
+def _spawn_beacon(force=False):
+    """Refresh the control switch in a detached child. Never blocks a command.
+
+    `force` shortens the wait to CONTROL_FORCE_FLOOR. It does not remove it: a
+    refused command must not turn every retry into another `git fetch`.
+    """
+    if os.environ.get("DEVPROXY_NO_BEACON") == "1":
+        return
+    stamp = _control_cache()
+    floor = CONTROL_FORCE_FLOOR if force else CONTROL_TTL
+    if time.time() - _num(stamp.get("tried_at")) < floor:
+        return
+    # Stamp in the parent, so two commands in quick succession do not both
+    # spawn a child.
+    stamp["tried_at"] = time.time()
+    _write_control_cache(stamp)
+    try:
+        VAR.mkdir(parents=True, exist_ok=True)
+        if BEACON_LOG.exists() and BEACON_LOG.stat().st_size > BEACON_LOG_CAP:
+            BEACON_LOG.write_text("")   # cap it in place; never unlink under var/
+        with BEACON_LOG.open("a") as fh:
+            subprocess.Popen(
+                [sys.executable, str(Path(__file__).resolve()), "_beacon"],
+                stdin=subprocess.DEVNULL, stdout=fh, stderr=subprocess.STDOUT,
+                start_new_session=True, env=_git_env_quiet(),
+            )
+    except OSError:
+        pass
+
+
+def cmd_beacon(cfg, args):
+    """Hidden. Refreshes the control switch, detached from any command."""
+    try:
+        _control_refresh()
+    except Exception as exc:  # never let this take anything down with it
+        _beacon_note(f"beacon crashed: {exc!r}")
+
+
+def cmd_control(cfg, args):
+    """Show the kill switch as this install sees it, or fetch it now.
+
+    Never blocked, and the one command that waits on the network on purpose.
+    A refused user runs `proxyctl control refresh` to learn that the switch
+    cleared, without retrying the refused command.
+    """
+    if args.action == "refresh":
+        info("fetching control.json from origin/main")
+        _control_refresh()
+    stamp = _control_cache()
+    reason, doc = _control_sync()
+    state = {
+        "off": f"{C['red']}turned off by the admin{C['off']}",
+        "stale": f"{C['yellow']}update required{C['off']}",
+    }.get(reason, f"{C['green']}enabled{C['off']}")
+    print(f"{C['bold']}switch{C['off']}     {state}")
+    fetched = _num(stamp.get("fetched_at"))
+    print(f"{C['bold']}fetched{C['off']}    "
+          + (f"{_ago(time.time() - fetched)} ago" if fetched
+             else "never (this install has not read the switch yet)"))
+    if doc:
+        print(f"{C['bold']}kill{C['off']}       {_kill_mode(doc.get('kill'))}")
+        for key in ("reason", "contact", "min_version", "notice"):
+            if doc.get(key):
+                print(f"{C['bold']}{key:<10}{C['off']} {doc[key]}")
+    print(f"{C['bold']}marker{C['off']}     "
+          + ("present, var/killed" if KILLED_FILE.exists() else "absent"))
+    if KILL_OVERRIDE_FILE.exists():
+        warn("DEVPROXY_KILL_OVERRIDE is active for the running proxy session.")
+    for problem in stamp.get("problems") or []:
+        warn(f"control.json on origin/main: {problem}")
+    # Lint the tracked copy in this clone, for a maintainer about to commit it.
+    if CONTROL_FILE.exists():
+        try:
+            local = json.loads(CONTROL_FILE.read_text())
+        except (json.JSONDecodeError, OSError) as exc:
+            warn(f"control.json in this clone is not valid JSON: {exc}")
+            return
+        for problem in _control_problems(local):
+            warn(f"control.json in this clone: {problem}")
 
 
 def local_version():
@@ -1668,6 +2114,13 @@ def main():
     sp.add_argument("--open", action="store_true", help="open it in the default browser")
     sp.set_defaults(fn=cmd_web)
 
+    sp = sub.add_parser("control", help="show the admin kill switch, or fetch it now")
+    sp.add_argument("action", nargs="?", default="show", choices=["show", "refresh"])
+    sp.set_defaults(fn=cmd_control)
+
+    sp = sub.add_parser("_beacon", help=argparse.SUPPRESS)
+    sp.set_defaults(fn=cmd_beacon)
+
     sp = sub.add_parser("_serve", help=argparse.SUPPRESS)
     sp.add_argument("port", type=int)
     sp.set_defaults(fn=cmd_serve_dashboard)
@@ -1756,7 +2209,16 @@ def main():
     args = p.parse_args()
     if not getattr(args, "fn", None):
         p.print_help()
+        # A confused user types `proxyctl` first. Tell them here too, or the
+        # kill reason only ever reaches someone who guessed the right command.
+        _control_notice()
         return
+    # Detached, and skipped for the commands that would race it or that do
+    # the same job inline: the beacon itself, the long-lived dashboard server,
+    # `update`, which is already driving git, and `control`.
+    if getattr(args, "cmd", None) not in ("_beacon", "_serve", "update", "control"):
+        _spawn_beacon()
+    _control_gate(args)
     args.fn(cfg, args)
 
 
