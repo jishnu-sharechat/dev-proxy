@@ -950,9 +950,13 @@ class Schema:
                 continue
             known, unknown = score
             bonus = 0 if prefer and prefer.lower() in name.lower() else 1
-            ranked.append((unknown, -known, bonus, name))
+            # Matched fields count for a message, unknown fields against it.
+            # Do not sort on the unknown count alone: a tiny message that
+            # matches one field with nothing unknown would beat the right
+            # message whenever the schema is a little older than the server.
+            ranked.append((unknown - known, unknown, bonus, name, known))
         ranked.sort()
-        return [(name, -neg_known, unknown) for unknown, neg_known, _b, name in ranked[:limit]]
+        return [(name, known, unknown) for _s, unknown, _b, name, known in ranked[:limit]]
 
     def describe(self, name):
         """One line per field, for `proxyctl proto show`."""

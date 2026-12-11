@@ -630,6 +630,12 @@ def cmd_flows(cfg, args):
         tag = ""
         if f.get("mocked"):
             tag = f" {C['yellow']}[mock]{C['off']}"
+            # A protobuf mock, or any refused action, also shows its tag:
+            # the reason for a 502 from a mock must be visible in this list.
+            extra = [r if len(r) <= 160 else r[:157] + "..." for r in f.get("rules") or []
+                     if "_proto" in r or "!NOT_APPLIED" in r]
+            if extra:
+                tag += f" {C['cyan']}[{','.join(extra)}]{C['off']}"
         elif f.get("rules"):
             tag = f" {C['cyan']}[{','.join(f['rules'])}]{C['off']}"
         print(f"{f.get('id'):>6}  {f.get('time',''):<8} {colour}{stxt:>3}{C['off']} "
@@ -1472,15 +1478,17 @@ def _decode_checked(schema, name, raw, fill=True):
     known, unknown = schema.fit(name, raw) or (0, 0)
     if unknown:
         best = schema.guess(raw, limit=1)
-        if best and best[0][0] != name and best[0][2] < unknown:
-            warn(f"{name} does not know {unknown} field(s) of this body, and "
-                 "another message fits better. Rank the candidates with "
-                 "`proxyctl proto guess <id>`.")
+        if best and best[0][2] - best[0][1] < unknown - known:
+            note = (f"{name} does not know {unknown} field(s) of this body, and "
+                    "another message fits better. Rank the candidates with "
+                    "`proxyctl proto guess <id>`.")
         else:
-            warn(f"{name} does not know {unknown} field(s) of this body. The "
-                 "loaded schema can be older than the server. The fields stay "
-                 f"in the mock under \"{dp_proto.UNKNOWN_KEY}\". Run `proxyctl proto load` "
-                 "after a pull of the .proto files.")
+            note = (f"{name} does not know {unknown} field(s) of this body. The "
+                    "loaded schema can be older than the server. The fields stay "
+                    f"in the JSON under \"{dp_proto.UNKNOWN_KEY}\". Run "
+                    "`proxyctl proto load` after a pull of the .proto files.")
+        # stderr, so `proxyctl proto decode ... | jq` still gets clean JSON.
+        print(f"{C['yellow']}note:{C['off']} {note}", file=sys.stderr)
     return data
 
 
