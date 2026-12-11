@@ -5,6 +5,7 @@
 ```
 bin/proxyctl            The CLI. Everything a human or agent runs. Stdlib only.
 addon/claude_addon.py   The mitmproxy addon: rules engine + flow log.
+addon/dp_proto.py       The .proto parser and protobuf codec. Both of the above import it.
 webui/index.html        The live dashboard. One file, no build, no deps.
 skill/SKILL.md          The Claude Code skill. install.sh substitutes the path.
 rules/rules.json        Live rules. Re-read on every request.

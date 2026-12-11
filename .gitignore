@@ -18,3 +18,7 @@ maps/*
 .vscode/
 __pycache__/
 *.pyc
+
+# The compiled protobuf schema. `proxyctl proto load` writes it from your
+# own .proto checkout, so it is local to each machine.
+proto/

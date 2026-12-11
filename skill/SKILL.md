@@ -109,8 +109,40 @@ user-typed name straight into a `json_patch` rule. Verify it first:
 After you add the rule, confirm it fired with `proxyctl flows --mocked`. A
 `!NOT_APPLIED` tag means the path was still wrong.
 
-Some endpoints may return `application/x-protobuf`. `json_patch` cannot edit
-those. Use `map_local` or `status` instead.
+## Protobuf endpoints
+
+JSON is the default. Use protobuf only when the response type is
+`application/x-protobuf` (see `resp_type` in `proxyctl show <id>`), or when
+the user asks for it. A rule without a `"proto"` key leaves a protobuf body
+untouched.
+
+1. Check the schema: `proxyctl proto status`. Nothing loaded: ask the user
+   for the directory that holds the `.proto` files, then run
+   `proxyctl proto load <dir>`.
+2. Find the message name. Protobuf bytes do not carry it.
+   - Best source: the app code. The response type of the API method is the
+     message. A Kotlin or Java class name works as it is.
+   - Otherwise: `proxyctl proto guess <id>`. Prefer the row with the most
+     matched fields and zero unknown fields. Several rows can tie on a small
+     body, so confirm the pick with `proxyctl proto decode <id> --type <Message>`
+     and read the output: real values in sensible fields mean the right message.
+   - An ambiguous short name prints the full names. Use one full name.
+3. Read the body: `proxyctl proto decode <id> --type <Message>`.
+4. Change it:
+   - A few fields: `json_patch` with `"proto": "<Message>"`. Verify each path
+     first with `proxyctl paths <id> <fieldname> --proto <Message>`.
+   - A whole response: `proxyctl mock <id> --name feed --proto <Message>`,
+     then edit `maps/feed.json`. The file is JSON; the app receives protobuf.
+   - No captured flow, or the user has a JSON file:
+     `proxyctl map <host> <path> [--file f.json] --proto <Message>`.
+5. Confirm with `proxyctl flows --mocked`. The tags are `map_local_proto` and
+   `json_patch_resp:proto`. A `!NOT_APPLIED[...]` suffix carries the reason. A
+   `502` from a protobuf mock means the JSON file does not fit the message;
+   the response body names the bad key.
+
+In a protobuf mock file, `null` means "not set". Set only one member of a
+`oneof`, and leave the others `null`. Keep the `"@unknown"` key when it is
+there: it holds fields the loaded schema does not know.
 
 Turn a real captured response into an editable mock:
 

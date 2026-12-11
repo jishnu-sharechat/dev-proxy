@@ -56,6 +56,7 @@ proxyctl flows --host api.example    # what the app called
 proxyctl show 57                     # one call in full
 proxyctl mock 57 --name feed         # serve that response from an editable file
 proxyctl map api.example.com /v1/feed  # same, without a captured flow
+proxyctl mock 57 --proto FeedResponse # a protobuf response, as editable JSON
 proxyctl rules add --json '{
   "id": "empty_feed",
   "match": {"host": "api\\.example\\.com", "path": "/feed"},

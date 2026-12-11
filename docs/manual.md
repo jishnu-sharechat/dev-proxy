@@ -197,6 +197,125 @@ proxyctl paths 57 gamesenabled              # find the exact dotted path
 
 The filter is case-insensitive, so it catches capitalization mistakes.
 
+## Protobuf endpoints
+
+JSON is the default everywhere. dev-proxy uses protobuf only when a rule or a
+command names a message. A rule with no `"proto"` key works exactly as before.
+
+The mock file stays JSON, so you edit it the same way. The proxy encodes the
+file to protobuf on every request.
+
+### Load your .proto files, once
+
+```bash
+proxyctl proto load ~/code/my-protos     # one or more directories
+proxyctl proto status                    # what is loaded
+proxyctl proto load                      # read the same directories again, after a pull
+```
+
+No `protoc` is necessary. dev-proxy reads the `.proto` files itself and
+stores the result in `proto/schema.json`. The proxy needs no restart.
+
+### Find the message for an endpoint
+
+Protobuf bytes do not carry the message name, so you must name it. Three ways
+to find it:
+
+```bash
+proxyctl proto guess 57            # rank the messages that fit captured flow 57
+proxyctl proto find feedresponse   # search the message names
+proxyctl proto show FeedResponse   # list the fields of one message
+```
+
+The app code is the best source: the response type of the API method is the
+message. A name from Kotlin or Java works too, because dev-proxy matches on
+the end of the name. A short name works when it is unique.
+
+### Read a protobuf body
+
+```bash
+proxyctl proto decode 57                       # no message: keys are field numbers
+proxyctl proto decode 57 --type FeedResponse   # real field names
+proxyctl proto decode 57 req --type FeedRequest
+proxyctl paths 57 --proto FeedResponse         # dotted paths, for json_patch
+```
+
+### Mock a protobuf response
+
+From a captured flow:
+
+```bash
+proxyctl mock 57 --name feed --proto FeedResponse
+```
+
+This writes `maps/feed.json` and a `map_local` rule with `"proto"`. The file
+lists every field of the message, also the fields the server did not send:
+
+- A plain field shows its default (`0`, `""`, `false`, `[]`).
+- `null` means "not set". It applies to a nested message, an `optional`
+  field, and each member of a `oneof`.
+
+From a URL, or from a JSON file you already have:
+
+```bash
+proxyctl map api.example.com /v1/feed --proto FeedResponse
+proxyctl map api.example.com /v1/feed --file ~/mocks/feed.json --proto FeedResponse
+```
+
+Or write the rule by hand:
+
+```bash
+proxyctl rules add --json '{
+  "id": "feed_mock",
+  "match": {"host": "api\\.example\\.com", "path": "^/v1/feed"},
+  "action": {"type": "map_local", "file": "maps/feed.json", "proto": "FeedResponse"}
+}'
+```
+
+Test a file before you use it: `proxyctl proto check FeedResponse maps/feed.json`.
+
+### Patch a protobuf response
+
+`json_patch` takes the same `"proto"` key. The proxy decodes the live
+response, applies the patch, and encodes it again.
+
+```bash
+proxyctl rules add --json '{
+  "id": "new_feed_on",
+  "match": {"path": "^/v1/feed"},
+  "action": {"type": "json_patch", "proto": "FeedResponse",
+             "set": {"payload.newFeed": true}}
+}'
+```
+
+Every field of the message is a valid path, also a field the server left at
+its default. A path below a `null` message needs `"create": true`. A name the
+message does not have never applies, with or without `create`.
+
+### The JSON form
+
+| protobuf | JSON |
+|---|---|
+| message | object, keyed by the field name from the `.proto` file |
+| `repeated` | array |
+| `map` | object |
+| 64-bit integer | number (a numeric string also works) |
+| `bytes` | base64 string |
+| enum | the value name (a number also works) |
+| a field the schema does not know | kept as base64 under `"@unknown"` |
+
+### When it fails
+
+A protobuf rule never fails silently.
+
+- A wrong key or a wrong value type in a mock file: the proxy answers `502`
+  with the reason, and the flow gets the tag `map_local_proto!NOT_APPLIED[...]`.
+- A patch that cannot apply: the response passes through untouched, and the
+  flow gets `json_patch_resp:proto!NOT_APPLIED[...]`.
+- A wrong message name: `proxyctl rules add` refuses the rule.
+
+`proxyctl flows --mocked` shows the tags.
+
 ## The web dashboard
 
 ```bash

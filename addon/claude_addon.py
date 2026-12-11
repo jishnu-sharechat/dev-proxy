@@ -16,10 +16,16 @@ import json
 import logging
 import os
 import re
+import sys
 import time
 from pathlib import Path
 
 from mitmproxy import http
+
+# dp_proto.py sits next to this file. mitmproxy puts the script directory on
+# sys.path only while it loads the script, so add it explicitly.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import dp_proto  # noqa: E402
 
 ROOT = Path(os.environ.get("DEVPROXY_HOME", Path(__file__).resolve().parent.parent))
 RULES_FILE = ROOT / "rules" / "rules.json"
@@ -27,6 +33,8 @@ VAR = ROOT / "var"
 FLOWS_FILE = VAR / "flows.jsonl"
 BODIES = VAR / "bodies"
 READY_FILE = VAR / "ready"
+SCHEMA_FILE = ROOT / "proto" / "schema.json"
+PROTO_CT = "application/x-protobuf"
 
 PREVIEW_CHARS = 600
 TEXTUAL = (
@@ -144,6 +152,32 @@ class Config:
         log.info("dev-proxy: loaded %d active rule(s)", len(self.rules))
 
 
+class ProtoSchema:
+    """Holds proto/schema.json and reloads it when the file changes.
+
+    `proxyctl proto load` writes the file. A rule needs it only when the rule
+    carries a "proto" key, so a session with no protobuf rule never reads it.
+    """
+
+    def __init__(self):
+        self.mtime = 0.0
+        self.schema = None
+
+    def get(self):
+        try:
+            mtime = SCHEMA_FILE.stat().st_mtime
+        except OSError:
+            raise dp_proto.ProtoError(
+                "no protobuf schema is loaded. Run `proxyctl proto load <dir>`."
+            ) from None
+        if mtime != self.mtime or self.schema is None:
+            self.schema = dp_proto.Schema.load(SCHEMA_FILE)
+            self.mtime = mtime
+            log.info("dev-proxy: loaded protobuf schema, %d message(s)",
+                     len(self.schema.messages))
+        return self.schema
+
+
 def _match(rule: dict, flow: http.HTTPFlow) -> bool:
     m = rule.get("match") or {}
     req = flow.request
@@ -195,6 +229,7 @@ def _one_match(pat: str, text: str) -> bool:
 class DevProxy:
     def __init__(self):
         self.cfg = Config()
+        self.proto = ProtoSchema()
         self.counter = self._last_id()
         # True while the id sequence has been reset for a missing flow log and
         # no entry has been written yet. Guards against a burst of requests
@@ -331,6 +366,31 @@ class DevProxy:
                 return
             body = path.read_bytes()
             headers = {"content-type": action.get("content_type") or _guess_ct(path)}
+            if action.get("proto"):
+                # The file stays JSON, so a person can edit it. The app gets
+                # protobuf. Only a rule with a "proto" key takes this branch.
+                try:
+                    schema = self.proto.get()
+                    body = schema.encode(
+                        schema.resolve(action["proto"]), json.loads(body.decode())
+                    )
+                except (dp_proto.ProtoError, ValueError) as exc:
+                    # Do not fall through to the real server: the mock would
+                    # look active while the app shows live data.
+                    log.error("dev-proxy: rule %s: cannot encode %s as %s: %s",
+                              tag, path, action["proto"], exc)
+                    flow.response = http.Response.make(
+                        502,
+                        f"dev-proxy: cannot encode {path} as {action['proto']}: {exc}\n",
+                        {"content-type": "text/plain"},
+                    )
+                    flow.metadata["dp_served_local"] = str(path)
+                    flow.metadata["dp_rules"].append(
+                        f"{tag}:map_local_proto!NOT_APPLIED[{exc}]"
+                    )
+                    return
+                ct = action.get("content_type") or ""
+                headers["content-type"] = ct if "proto" in ct.lower() else PROTO_CT
             headers.update(action.get("headers") or {})
             delay = action.get("delay_ms")
             if delay:
@@ -339,7 +399,9 @@ class DevProxy:
                 int(action.get("status", 200)), body, headers
             )
             flow.metadata["dp_served_local"] = str(path)
-            flow.metadata["dp_rules"].append(f"{tag}:map_local")
+            flow.metadata["dp_rules"].append(
+                f"{tag}:map_local_proto" if action.get("proto") else f"{tag}:map_local"
+            )
 
         elif kind == "map_remote":
             if action.get("url"):
@@ -447,6 +509,12 @@ class DevProxy:
             self._patch_json(resp, action, flow, tag, "resp")
 
     def _patch_json(self, message, action, flow, tag, side):
+        ct = message.headers.get("content-type", "").lower()
+        if action.get("proto") and "json" not in ct:
+            # A server can still answer JSON on an endpoint that normally
+            # speaks protobuf (an error body, for one). Patch that as JSON.
+            self._patch_proto(message, action, flow, tag, side)
+            return
         try:
             text = message.get_text(strict=False)
         except ValueError:
@@ -458,6 +526,49 @@ class DevProxy:
         except json.JSONDecodeError:
             log.warning("dev-proxy: json_patch on non-JSON body (%s)", flow.request.path)
             return
+        failed = self._apply_patch(data, action, tag)
+        message.set_text(json.dumps(data))
+        mark = f"{tag}:json_patch_{side}"
+        if failed:
+            # Make a partly applied patch visible in `proxyctl flows`, not just
+            # in the proxy log that nobody reads.
+            mark += f"!NOT_APPLIED[{'; '.join(failed)}]"
+        flow.metadata["dp_rules"].append(mark)
+
+    def _patch_proto(self, message, action, flow, tag, side):
+        """json_patch on a protobuf body: decode, patch, encode.
+
+        The body stays untouched when any step fails, and the tag says why.
+        """
+        mark = f"{tag}:json_patch_{side}:proto"
+        try:
+            raw = message.get_content(strict=False) or b""
+        except ValueError:
+            raw = b""
+        if not raw:
+            return
+        try:
+            schema = self.proto.get()
+            name = schema.resolve(action["proto"])
+            # fill=True puts every declared field in the dict. protobuf drops
+            # a default value from the wire, so without it a patch that sets
+            # `flag: true` on a false flag would find no such path.
+            data = schema.decode(name, raw, fill=True, strict=True)
+            failed = self._apply_patch(data, action, tag)
+            body = schema.encode(name, data)
+        except (dp_proto.ProtoError, ValueError) as exc:
+            log.warning("dev-proxy: rule %s: json_patch on protobuf did NOT apply: %s",
+                        tag, exc)
+            flow.metadata["dp_rules"].append(f"{mark}!NOT_APPLIED[{exc}]")
+            return
+        message.set_content(body)
+        if failed:
+            mark += f"!NOT_APPLIED[{'; '.join(failed)}]"
+        flow.metadata["dp_rules"].append(mark)
+
+    @staticmethod
+    def _apply_patch(data, action, tag):
+        """Apply set, delete, and merge. Returns the paths that did not apply."""
         create = bool(action.get("create"))
         failed = []
         for path, value in (action.get("set") or {}).items():
@@ -478,13 +589,7 @@ class DevProxy:
         if action.get("merge"):
             if isinstance(data, dict) and isinstance(action["merge"], dict):
                 data.update(action["merge"])
-        message.set_text(json.dumps(data))
-        mark = f"{tag}:json_patch_{side}"
-        if failed:
-            # Make a partly applied patch visible in `proxyctl flows`, not just
-            # in the proxy log that nobody reads.
-            mark += f"!NOT_APPLIED[{'; '.join(failed)}]"
-        flow.metadata["dp_rules"].append(mark)
+        return failed
 
     # --------------------------------------------------------------- record
 
@@ -586,6 +691,13 @@ class DevProxy:
                         except json.JSONDecodeError:
                             pass
                     target.write_text(body)
+                elif "protobuf" in (content_type or "").lower():
+                    # Save protobuf without gzip or brotli, so `proxyctl
+                    # proto decode` and `proxyctl mock --proto` can read it.
+                    try:
+                        target.write_bytes(message.get_content(strict=False) or raw)
+                    except ValueError:
+                        target.write_bytes(raw)
                 else:
                     target.write_bytes(raw)
                 path = str(target.relative_to(ROOT))

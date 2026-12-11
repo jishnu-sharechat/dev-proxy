@@ -44,6 +44,13 @@ WEB_LOG_FILE = VAR / "webui.log"
 UPDATE_STAMP = VAR / "update_check.json"
 SKILL_SRC = ROOT / "skill" / "SKILL.md"
 SKILL_DST = Path.home() / ".claude" / "skills" / "dev-proxy" / "SKILL.md"
+SCHEMA_FILE = ROOT / "proto" / "schema.json"
+PROTO_CT = "application/x-protobuf"
+
+# The protobuf parser and codec live next to the addon, because the addon
+# needs the same code and cannot import from bin/.
+sys.path.insert(0, str(ROOT / "addon"))
+import dp_proto  # noqa: E402
 
 DEFAULT_BYPASS = ["localhost", "127.0.0.1", "10.0.2.2", "*.local"]
 
@@ -301,6 +308,12 @@ def cmd_status(cfg, args):
         print(f"  {mark} {r.get('id','?'):<12} {kinds:<14} {r.get('name','')}")
     n = sum(1 for _ in FLOWS_FILE.open()) if FLOWS_FILE.exists() else 0
     print(f"{C['bold']}flows{C['off']}    {n} captured")
+    if SCHEMA_FILE.exists():
+        try:
+            count = len(dp_proto.Schema.load(SCHEMA_FILE).messages)
+            print(f"{C['bold']}protobuf{C['off']} {count} message(s) loaded")
+        except dp_proto.ProtoError as exc:
+            print(f"{C['bold']}protobuf{C['off']} {C['red']}{exc}{C['off']}")
     upd = update_check()
     if upd and upd.get("behind"):
         warn(f"update available: {upd['behind']} commit(s) behind origin/main. "
@@ -665,7 +678,11 @@ def cmd_show(cfg, args):
             continue
         print(f"\n{C['bold']}{label}{C['off']}"
               + (f" {C['dim']}({ROOT / path}){C['off']}" if path else ""))
-        if args.full and path and (ROOT / path).exists():
+        if "protobuf" in (f.get(f"{side}_type") or ""):
+            print(preview)
+            print(f"  {C['dim']}protobuf: read it with "
+                  f"`proxyctl proto decode {f['id']} {side}`{C['off']}")
+        elif args.full and path and (ROOT / path).exists():
             print((ROOT / path).read_text(errors="replace"))
         else:
             print(preview)
@@ -831,6 +848,20 @@ def _validate_rule(rule):
             p = p if p.is_absolute() else ROOT / p
             if not p.exists():
                 die(f"map_local file does not exist: {p}")
+        if a.get("proto"):
+            if kind not in ("map_local", "json_patch"):
+                die(f'"proto" works on map_local and json_patch, not on {kind}')
+            # Check the message name and the mock file now. A bad name must
+            # fail here, not on the first request from the app.
+            schema = _schema()
+            a["proto"] = schema.resolve(a["proto"])
+            if kind == "map_local":
+                try:
+                    schema.encode(a["proto"], json.loads(p.read_text()))
+                except json.JSONDecodeError as exc:
+                    die(f'a map_local file with "proto" must hold JSON. {p}: {exc}')
+                except dp_proto.ProtoError as exc:
+                    die(f"{p} does not fit {a['proto']}: {exc}")
 
 
 # ------------------------------------------------------------------ extras
@@ -1286,10 +1317,20 @@ def cmd_paths(cfg, args):
     src = f.get("resp_body_file")
     if not src or not (ROOT / src).exists():
         die(f"flow {args.id} has no saved response body")
-    try:
-        data = json.loads((ROOT / src).read_text(errors="replace"))
-    except json.JSONDecodeError as exc:
-        die(f"the response body is not JSON: {exc}")
+    if args.proto:
+        schema = _schema()
+        # fill=True lists every field the message declares. protobuf leaves a
+        # default value off the wire, and such a field is still patchable.
+        data = _decode_checked(schema, schema.resolve(args.proto), _flow_bytes(f, "resp"))
+    elif "protobuf" in (f.get("resp_type") or ""):
+        die(f"flow {args.id} has a protobuf response. Name its message: "
+            f"`proxyctl paths {args.id} --proto <Message>`. "
+            f"`proxyctl proto guess {args.id}` ranks the candidates.")
+    else:
+        try:
+            data = json.loads((ROOT / src).read_text(errors="replace"))
+        except json.JSONDecodeError as exc:
+            die(f"the response body is not JSON: {exc}")
 
     rows = []
 
@@ -1339,9 +1380,14 @@ def cmd_map(cfg, args):
     if not target.is_absolute():
         target = ROOT / target
     created = False
+    proto = None
+    if args.proto:
+        schema = _schema()
+        proto = schema.resolve(args.proto)
     if not target.exists():
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(_seed_body(args.host, args.path))
+        target.write_text(_seed_proto(schema, proto, args.host, args.path) if proto
+                          else _seed_body(args.host, args.path))
         created = True
     try:
         file_ref = str(target.relative_to(ROOT))
@@ -1360,6 +1406,11 @@ def cmd_map(cfg, args):
             "content_type": args.content_type,
         },
     }
+    if proto:
+        rule["action"]["proto"] = proto
+        if "proto" not in args.content_type.lower():
+            rule["action"]["content_type"] = PROTO_CT
+        _validate_rule(rule)  # an existing JSON file must fit the message
     data = read_rules()
     data.setdefault("rules", [])
     data["rules"] = [r for r in data["rules"] if r.get("id") != rule_id]
@@ -1382,6 +1433,65 @@ def _seed_body(host, path):
     return "{\n}\n"
 
 
+def _seed_proto(schema, name, host, path):
+    """JSON for a protobuf mock: the newest captured response, or a skeleton."""
+    for f in reversed(_read_flows()):
+        if (f.get("host") == host and f.get("path") == path
+                and "protobuf" in (f.get("resp_type") or "") and f.get("resp_body_file")
+                and (ROOT / f["resp_body_file"]).exists()):
+            try:
+                data = _decode_checked(schema, name, _flow_bytes(f, "resp"))
+            except dp_proto.ProtoError as exc:
+                warn(f"captured flow #{f.get('id')} does not decode as {name}: {exc}")
+                break
+            info(f"seeded the file from captured flow #{f.get('id')}")
+            return _json_text(data)
+    info(f"no captured response to seed from. Wrote every field of {name} with its default.")
+    return _json_text(schema.decode(name, b"", fill=True))
+
+
+def _json_text(data):
+    return json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+
+
+def _schema():
+    if not SCHEMA_FILE.exists():
+        die("no protobuf schema is loaded. Run `proxyctl proto load <dir>` with "
+            "the directory that holds your .proto files.")
+    return dp_proto.Schema.load(SCHEMA_FILE)
+
+
+def _decode_checked(schema, name, raw, fill=True):
+    """Decode a body, and warn when another message fits it better.
+
+    Protobuf bytes carry no message name. The wrong message often decodes
+    with no error and gives a mock that looks right and is wrong. Unknown
+    fields are the one visible sign, so compare against the best fit.
+    """
+    data = schema.decode(name, raw, fill=fill, strict=True)
+    known, unknown = schema.fit(name, raw) or (0, 0)
+    if unknown:
+        best = schema.guess(raw, limit=1)
+        if best and best[0][0] != name and best[0][2] < unknown:
+            warn(f"{name} does not know {unknown} field(s) of this body, and "
+                 "another message fits better. Rank the candidates with "
+                 "`proxyctl proto guess <id>`.")
+        else:
+            warn(f"{name} does not know {unknown} field(s) of this body. The "
+                 "loaded schema can be older than the server. The fields stay "
+                 f"in the mock under \"{dp_proto.UNKNOWN_KEY}\". Run `proxyctl proto load` "
+                 "after a pull of the .proto files.")
+    return data
+
+
+def _flow_bytes(f, side):
+    """The saved body of a flow, as protobuf bytes."""
+    src = f.get(f"{side}_body_file")
+    if not src or not (ROOT / src).exists():
+        die(f"flow {f.get('id')} has no saved {side} body")
+    return dp_proto.unwrap((ROOT / src).read_bytes())
+
+
 def cmd_mock(cfg, args):
     """Shortcut: capture a real response, save it, and serve it locally."""
     flows = {str(f.get("id")): f for f in _read_flows()}
@@ -1393,8 +1503,24 @@ def cmd_mock(cfg, args):
         die(f"flow {args.id} has no saved response body to seed the mock")
     name = args.name or (re.sub(r"[^a-zA-Z0-9]+", "_", f.get("path", "mock")).strip("_") or "mock")
     ext = Path(src).suffix or ".json"
-    target = MAPS / f"{name}{ext}"
-    target.write_bytes((ROOT / src).read_bytes())
+    proto = None
+    if args.proto:
+        # Decode to JSON, so the mock is a file a person can edit. The rule
+        # carries "proto", and the addon encodes the file on every request.
+        schema = _schema()
+        proto = schema.resolve(args.proto)
+        data = _decode_checked(schema, proto, _flow_bytes(f, "resp"))
+        target = MAPS / f"{name}.json"
+        MAPS.mkdir(parents=True, exist_ok=True)
+        target.write_text(_json_text(data))
+    else:
+        target = MAPS / f"{name}{ext}"
+        target.write_bytes((ROOT / src).read_bytes())
+        if "protobuf" in (f.get("resp_type") or ""):
+            warn("this response is protobuf, so the mock file is raw bytes. "
+                 f"For a JSON file you can edit, run `proxyctl mock {args.id} "
+                 f"--proto <Message>`. `proxyctl proto guess {args.id}` ranks "
+                 "the candidates.")
     rule = {
         "id": args.rule_id or f"mock_{name}"[:40],
         "name": f"map local for {f.get('path')}",
@@ -1407,6 +1533,10 @@ def cmd_mock(cfg, args):
             "content_type": f.get("resp_type") or "application/json",
         },
     }
+    if proto:
+        rule["action"]["proto"] = proto
+        if "proto" not in rule["action"]["content_type"].lower():
+            rule["action"]["content_type"] = PROTO_CT
     data = read_rules()
     data.setdefault("rules", [])
     data["rules"] = [r for r in data["rules"] if r.get("id") != rule["id"]]
@@ -1414,6 +1544,127 @@ def cmd_mock(cfg, args):
     write_rules(data)
     ok(f"mock body at {target}")
     ok(f"rule {rule['id']} added. Edit the file, then reload the screen in the app.")
+    if proto:
+        print(f"  The file is JSON. The app receives protobuf ({proto}).")
+        print("  A null value means the field is not set. A wrong key makes the")
+        print("  proxy answer 502, and `proxyctl flows --mocked` shows the reason.")
+
+
+# ------------------------------------------------------------------- proto
+
+def cmd_proto(cfg, args):
+    """Load .proto files, and read protobuf bodies with them."""
+    act = args.action
+    rest = args.args
+
+    if act == "load":
+        paths = rest
+        if not paths and SCHEMA_FILE.exists():
+            paths = dp_proto.Schema.load(SCHEMA_FILE).data.get("sources") or []
+        if not paths:
+            die("pass the directory that holds your .proto files: "
+                "`proxyctl proto load <dir> [<dir> ...]`")
+        schema = dp_proto.compile_dirs(paths)
+        SCHEMA_FILE.parent.mkdir(parents=True, exist_ok=True)
+        # Atomic, for the same reason as rules.json: the addon reads this
+        # file while a request is in flight.
+        tmp = SCHEMA_FILE.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(schema))
+        tmp.replace(SCHEMA_FILE)
+        ok(f"loaded {len(schema['messages'])} message(s) and {len(schema['enums'])} "
+           f"enum(s) from {schema['files']} file(s)")
+        for w in schema["warnings"][:10]:
+            warn(w)
+        if len(schema["warnings"]) > 10:
+            warn(f"... {len(schema['warnings']) - 10} more warning(s)")
+        print("  No restart is needed. The proxy reads the schema on the next request.")
+        return
+
+    if act == "status":
+        if not SCHEMA_FILE.exists():
+            print("no protobuf schema is loaded. Run `proxyctl proto load <dir>`.")
+            return
+        d = dp_proto.Schema.load(SCHEMA_FILE).data
+        print(f"{len(d['messages'])} message(s), {len(d['enums'])} enum(s), "
+              f"{d.get('files')} file(s)")
+        print("loaded " + time.strftime("%Y-%m-%d %H:%M", time.localtime(d.get("loaded_at", 0))))
+        for src in d.get("sources") or []:
+            print(f"  from {src}")
+        if d.get("warnings"):
+            warn(f"{len(d['warnings'])} warning(s). Run `proxyctl proto load` to see them.")
+        return
+
+    schema = _schema()
+
+    if act == "find":
+        query = (rest[0] if rest else "").lower()
+        hits = sorted(m for m in schema.messages if query in m.lower())
+        for m in hits[: args.limit]:
+            print(f"  {m}")
+        if len(hits) > args.limit:
+            print(f"  ... {len(hits) - args.limit} more. Narrow the text, or raise --limit.")
+        if not hits:
+            print(f"no message name contains {query!r}")
+        return
+
+    if act == "show":
+        if not rest:
+            die("pass a message name: `proxyctl proto show <Message>`")
+        name = schema.resolve(rest[0])
+        print(f"{C['bold']}{name}{C['off']}")
+        for number, fname, kind in schema.describe(name):
+            print(f"  {number:>4}  {fname:<32} {kind}")
+        return
+
+    if act == "check":
+        if len(rest) != 2:
+            die("usage: `proxyctl proto check <Message> <file.json>`")
+        name = schema.resolve(rest[0])
+        try:
+            data = json.loads(Path(rest[1]).expanduser().read_text())
+        except (OSError, json.JSONDecodeError) as exc:
+            die(f"cannot read {rest[1]} as JSON: {exc}")
+        body = schema.encode(name, data)
+        ok(f"{rest[1]} fits {name} ({len(body)} bytes of protobuf)")
+        return
+
+    # guess and decode read a body: a flow id, or a file path.
+    if not rest:
+        die(f"pass a flow id: `proxyctl proto {act} <id> [req|resp]`")
+    side = rest[1] if len(rest) > 1 else "resp"
+    if side not in ("req", "resp"):
+        die("the side must be `req` or `resp`")
+    if Path(rest[0]).expanduser().is_file():
+        raw = dp_proto.unwrap(Path(rest[0]).expanduser().read_bytes())
+    else:
+        f = {str(x.get("id")): x for x in _read_flows()}.get(rest[0])
+        if not f:
+            die(f"no flow with id {rest[0]}")
+        raw = _flow_bytes(f, side)
+
+    if act == "guess":
+        ranked = schema.guess(raw, prefer="Response" if side == "resp" else "Request",
+                              limit=args.limit if args.limit != 200 else 10)
+        if not ranked:
+            print("no loaded message matches this body. Check that the schema "
+                  "holds the service: `proxyctl proto find <text>`.")
+            return
+        print(f"  {'MATCHED':>7} {'UNKNOWN':>7}  MESSAGE")
+        for name, known, unknown in ranked:
+            print(f"  {known:>7} {unknown:>7}  {name}")
+        print(f"{C['dim']}The best fit has the most matched fields and no unknown "
+              f"field. Confirm it against the app code.{C['off']}")
+        return
+
+    if act == "decode":
+        if args.type:
+            data = _decode_checked(schema, schema.resolve(args.type), raw, fill=args.all)
+        else:
+            data = dp_proto.decode_raw(raw)
+            print(f"{C['dim']}no --type given: keys are field numbers. "
+                  f"Find the message with `proxyctl proto guess`.{C['off']}",
+                  file=sys.stderr)
+        print(json.dumps(data, indent=2, ensure_ascii=False))
 
 
 # --------------------------------------------------------------------- cli
@@ -1494,6 +1745,8 @@ def main():
     sp.add_argument("id")
     sp.add_argument("query", nargs="?", help="case-insensitive filter on the path")
     sp.add_argument("--limit", type=int, default=200)
+    sp.add_argument("--proto", metavar="MESSAGE",
+                    help="the response is protobuf: decode it as this message")
     sp.set_defaults(fn=cmd_paths)
 
     sp = sub.add_parser("clear", help="delete the flow log and saved bodies")
@@ -1512,7 +1765,32 @@ def main():
     sp = sub.add_parser("mock", help="turn a captured response into a map-local rule")
     sp.add_argument("id")
     sp.add_argument("--name"); sp.add_argument("--rule-id")
+    sp.add_argument("--proto", metavar="MESSAGE",
+                    help="the response is protobuf: write the mock as editable "
+                         "JSON and encode it as this message on every request")
     sp.set_defaults(fn=cmd_mock)
+
+    sp = sub.add_parser(
+        "proto", help="load .proto files and read protobuf bodies",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description="""protobuf support. JSON stays the default everywhere; a rule or a
+command uses protobuf only when you pass a message name.
+
+  proxyctl proto load <dir>...        read .proto files (run again after a pull)
+  proxyctl proto status               what is loaded
+  proxyctl proto find <text>          search message names
+  proxyctl proto show <Message>       list the fields of a message
+  proxyctl proto guess <id> [side]    rank the messages that fit a captured body
+  proxyctl proto decode <id> [side]   print a captured body as JSON
+  proxyctl proto check <Message> <file.json>   test that a JSON file encodes""")
+    sp.add_argument("action", choices=["load", "status", "find", "show", "guess",
+                                       "decode", "check"])
+    sp.add_argument("args", nargs="*")
+    sp.add_argument("--type", metavar="MESSAGE", help="decode: the message name")
+    sp.add_argument("--all", action="store_true",
+                    help="decode: also print the fields the body does not carry")
+    sp.add_argument("--limit", type=int, default=200)
+    sp.set_defaults(fn=cmd_proto)
 
     sp = sub.add_parser("map", help="serve a URL from a local file you edit live")
     sp.add_argument("host", help="host to match, e.g. api.example.com")
@@ -1523,6 +1801,8 @@ def main():
     sp.add_argument("--name"); sp.add_argument("--rule-id")
     sp.add_argument("--regex", action="store_true",
                     help="treat host and path as regexes instead of literals")
+    sp.add_argument("--proto", metavar="MESSAGE",
+                    help="serve the JSON file as protobuf, encoded as this message")
     sp.set_defaults(fn=cmd_map)
 
     sp = sub.add_parser("replay", help="send a captured request again")
@@ -1542,7 +1822,10 @@ def main():
     if not getattr(args, "fn", None):
         p.print_help()
         return
-    args.fn(cfg, args)
+    try:
+        args.fn(cfg, args)
+    except dp_proto.ProtoError as exc:
+        die(str(exc))
 
 
 if __name__ == "__main__":
