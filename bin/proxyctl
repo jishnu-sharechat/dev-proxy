@@ -853,13 +853,15 @@ def cmd_replay(cfg, args):
         if k.lower() not in skip:
             req.add_header(k, v)
     proxy = f"http://127.0.0.1:{cfg['port']}"
-    opener = urllib.request.build_opener(
-        urllib.request.ProxyHandler({"http": proxy, "https": proxy})
-    )
-    import ssl
-    ctx = ssl.create_default_context(cafile=str(CA_PEM)) if CA_PEM.exists() else None
-    if ctx:
-        opener.add_handler(urllib.request.HTTPSHandler(context=ctx))
+    handlers = [urllib.request.ProxyHandler({"http": proxy, "https": proxy})]
+    # The proxy re-signs HTTPS with its own CA, so trust that CA. Pass the
+    # handler into build_opener: add_handler() after the build leaves the
+    # default HTTPSHandler in front, and that one rejects the proxy's cert.
+    if CA_PEM.exists():
+        import ssl
+        ctx = ssl.create_default_context(cafile=str(CA_PEM))
+        handlers.append(urllib.request.HTTPSHandler(context=ctx))
+    opener = urllib.request.build_opener(*handlers)
     try:
         with opener.open(req, timeout=args.timeout) as resp:
             print(f"{resp.status} {resp.reason}  {len(resp.read())} bytes")
