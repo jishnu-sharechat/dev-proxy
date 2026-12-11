@@ -106,6 +106,8 @@ repo path substituted. Claude runs the same CLI you run by hand.
 |---|---|
 | `var/flows.jsonl` | One JSON line per captured flow |
 | `var/bodies/` | Full request/response bodies, one file each |
+| `addon/dp_proto.py` | The `.proto` parser and the protobuf codec. `proxyctl` and the addon both import it |
+| `proto/schema.json` | The compiled schema from `proxyctl proto load`. Gitignored. The addon re-reads it when it changes |
 | `var/flows.mitm` | The raw mitmproxy dump; the source for HAR export |
 | `var/mitm.log` | mitmproxy's own log |
 | `var/addon.log` | Rule warnings, e.g. a `json_patch` that did not apply |

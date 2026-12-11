@@ -68,8 +68,25 @@ first when you need a clean export.
 
 ## The response is protobuf. Can json_patch edit it?
 
-No. `json_patch` works on JSON bodies only. Use `map_local` or `status` for
-`application/x-protobuf` endpoints.
+Yes, when you name the message. Load your `.proto` files once with
+`proxyctl proto load <dir>`, then add `"proto": "<Message>"` to the
+`json_patch` or `map_local` action. The mock file stays JSON. See "Protobuf
+endpoints" in the [manual](manual.md).
+
+Without a `"proto"` key, `json_patch` works on JSON bodies only and leaves a
+protobuf body untouched.
+
+## How do I find the message name for an endpoint?
+
+Protobuf bytes do not carry it. Read the response type of the API method in
+the app code, or run `proxyctl proto guess <flow id>`. The command ranks the
+loaded messages by how well they fit the captured body.
+
+## Does protobuf support need protoc?
+
+No. dev-proxy reads `.proto` files with its own parser, in the standard
+library. It does not read a compiled descriptor file, a `.jar`, or gRPC
+framing.
 
 ## Can I delete files in var/ by hand?
 
